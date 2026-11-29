@@ -16,6 +16,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -62,6 +63,14 @@ X264_ARGS = ["-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
              "-color_range", "tv", "-colorspace", "bt709",
              "-color_primaries", "bt709", "-color_trc", "bt709",
              "-movflags", "+faststart"]
+
+_TRAIL_NUM = re.compile(r"(\d+)\s*$")
+
+def frame_key(path):
+    stem = os.path.splitext(os.path.basename(path))[0]
+    m = _TRAIL_NUM.search(stem)
+    name = os.path.basename(path).lower()
+    return (0, int(m.group(1)), name) if m else (1, 0, name)
 
 def to_u8(img):
     return np.clip(img * 255.0 + 0.5, 0, 255).astype(np.uint8)
@@ -249,6 +258,8 @@ class Source:
         self.src = fcore.open_source(path)
         if not self.src:
             raise ValueError(f"no frames in {path}")
+        if getattr(self.src, "kind", "") == "images":
+            self.src.files = sorted(self.src.files, key=frame_key)
         self.n = len(self.src)
         self.fps = float(getattr(self.src, "fps", 0) or 18.0)
         self.record = self._read_record()
