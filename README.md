@@ -60,6 +60,8 @@ versions of the same scene side by side — split, side by side, or with the
 amplified difference — and rendering the comparison to a video. Undocumented
 beyond its tooltips; there is not much to it.
 
+cineFlow is one of the cineTools, next to [cineAlign](https://github.com/cpixip/cineAlign) and [cineColor](https://github.com/cpixip/cineColor).
+
 ## Getting started
 
 - **[INSTALL.md](INSTALL.md)** — installation, from a machine with no
