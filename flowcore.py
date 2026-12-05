@@ -96,21 +96,31 @@ def make_cfg(**overrides):
     cfg.setdefault("_neighbor_offset", 1)
     return cfg
 
+class VramModel(NamedTuple):
+    limit: float
+    base: float
+    frame: float
+    nbr: float
+    raft: float
+
+RAFT_VRAM = VramModel(limit=7.5, base=0.05, frame=0.062, nbr=0.044,
+                      raft=1.43 * 2.8)
+
 class Backend(NamedTuple):
     key: str
     label: str
     gpu: bool
     color: bool
-    max_pixels: int
+    vram: object
     probe: str
     note: str
 
 BACKENDS = OrderedDict((b.key, b) for b in (
-    Backend("RAFT", "RAFT", True,  True,  1_690_000, "torchvision",
+    Backend("RAFT", "RAFT", True,  True,  RAFT_VRAM, "torchvision",
             "Torch/GPU. Accurate, robust against grain -- but fills areas "
             "without correspondence with self-consistent flow that passes "
             "geoTrust."),
-    Backend("DIS",    "DIS",  False, False, 0, "cv2",
+    Backend("DIS",    "DIS",  False, False, None, "cv2",
             "OpenCV/CPU. Faster, and fails LOUDLY: without correspondence "
             "the flow becomes incoherent and geoTrust catches it."),
 ))
@@ -137,12 +147,44 @@ def backend_wants_color(key):
     b = BACKENDS.get(key)
     return bool(b.color) if b else False
 
-def min_flow_div(key, width, height):
+def flow_input_size(width, height, downscale):
+    ds = float(downscale)
+    if ds <= 1.0 + 1e-6:
+        fw, fh = int(width), int(height)
+    else:
+        lv = int(math.floor(math.log2(ds)))
+        fw, fh = int(width), int(height)
+        for _ in range(lv):
+            fw, fh = (fw + 1) // 2, (fh + 1) // 2
+        rest = ds / (2 ** lv)
+        if rest > 1.0 + 1e-6:
+            fw = max(8, int(round(fw / rest)))
+            fh = max(8, int(round(fh / rest)))
+    return fw + (-fw) % 8, fh + (-fh) % 8
+
+def vram_need(key, width, height, context, downscale):
     b = BACKENDS.get(key)
-    if not b or not b.max_pixels or not width or not height:
+    m = b.vram if b else None
+    if m is None:
+        return None
+    P = float(width) * float(height) / 1e6
+    fw, fh = flow_input_size(width, height, downscale)
+    F = fw * fh / 1e6
+    return m.base + P * (m.frame + m.nbr * 2 * int(context)) + m.raft * F * F
+
+DOWNSCALE_MAX = 8.0
+DOWNSCALE_STEP = 0.1
+
+def min_flow_div(key, width, height, context):
+    b = BACKENDS.get(key)
+    if not b or b.vram is None or not width or not height:
         return 1.0
-    need = math.sqrt(float(width) * float(height) / float(b.max_pixels))
-    return max(1.0, math.ceil(need * 20.0) / 20.0)
+    steps = int(round((DOWNSCALE_MAX - 1.0) / DOWNSCALE_STEP))
+    for i in range(steps + 1):
+        ds = round(1.0 + DOWNSCALE_STEP * i, 2)
+        if vram_need(key, width, height, context, ds) <= b.vram.limit:
+            return ds
+    return None
 
 def resolve_backend(cfg=None, backend=None):
     want = backend or (cfg or {}).get("flow_backend") or DEFAULT_BACKEND
@@ -654,14 +696,16 @@ def compute_flow(rgb_from, rgb_to, cfg, backend, cache=None, key_from=None, key_
         flow[..., 1] *= sy
     return flow
 
-def warp(img, flow):
+def warp(img, flow, cubic=False):
     h, w = flow.shape[:2]
     xx, yy = np.meshgrid(np.arange(w, dtype=np.float32),
                          np.arange(h, dtype=np.float32))
     map_x = (xx + flow[..., 0]).astype(np.float32)
     map_y = (yy + flow[..., 1]).astype(np.float32)
-    return cv2.remap(img, map_x, map_y, interpolation=cv2.INTER_LINEAR,
-                     borderMode=cv2.BORDER_REFLECT)
+    out = cv2.remap(img, map_x, map_y,
+                    interpolation=cv2.INTER_CUBIC if cubic else cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_REFLECT)
+    return np.clip(out, 0.0, 1.0) if cubic else out
 
 def sigmoid_trust(err, mismatch, softness):
     raw = 1.0 - 1.0 / (1.0 + np.exp(-((err - mismatch) / softness)))
@@ -762,7 +806,7 @@ def _smooth_detail(luma, sigma, detail_filter, detail_eps):
 def _neighbor_diag(f0, fj, cfg, backend, cache=None):
     flow_fwd = compute_flow(f0, fj, cfg, backend, cache=cache, key_from=id(f0), key_to=id(fj))
     flow_bwd = compute_flow(fj, f0, cfg, backend, cache=cache, key_from=id(fj), key_to=id(f0))
-    warped_frame   = warp(fj, flow_fwd)
+    warped_frame   = warp(fj, flow_fwd, cubic=True)
     warped_flow_bw = warp(flow_bwd, flow_fwd)
     resid = flow_fwd + warped_flow_bw
     gtrust = geometric_trust(

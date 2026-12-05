@@ -959,7 +959,7 @@ class Pipeline:
             flow[:, 1] *= sy
         return flow
 
-    def _warp(self, img, flow):
+    def _warp(self, img, flow, cubic=False):
         _, _, h, w = img.shape
         grid_y, grid_x = self.torch.meshgrid(
             self.torch.linspace(-1.0, 1.0, h, device=img.device, dtype=img.dtype),
@@ -970,8 +970,10 @@ class Pipeline:
             (flow[:, 0] * 2.0 / max(w - 1, 1),
              flow[:, 1] * 2.0 / max(h - 1, 1)), dim=-1)
         grid = base + norm_flow
-        return self.PF.grid_sample(img, grid, mode='bilinear',
-                                   padding_mode='reflection', align_corners=True)
+        out = self.PF.grid_sample(img, grid,
+                                  mode='bicubic' if cubic else 'bilinear',
+                                  padding_mode='reflection', align_corners=True)
+        return out.clamp(0.0, 1.0) if cubic else out
 
     def sigmoid_trust(self, err, mismatch, softness):
         raw = 1.0 - self.torch.sigmoid((err - mismatch) / softness)
@@ -996,7 +998,7 @@ class Pipeline:
         for off in data["neighbor_offsets"]:
             flow_fwd = self.stage_b_flow(prep[0], prep[off], H, W)
             flow_bwd = self.stage_b_flow(prep[off], prep[0], H, W)
-            warped_frame = self._warp(data["neighbors"][off], flow_fwd)
+            warped_frame = self._warp(data["neighbors"][off], flow_fwd, cubic=True)
             warped_flow_bw = self._warp(flow_bwd, flow_fwd)
             resid = flow_fwd + warped_flow_bw
             gtrust = self._geometric_trust(resid)
@@ -1399,15 +1401,17 @@ def run_pipeline_scene(scene, config, run_dir, pipeline,
 
     import flowcore as _fc
     _want = str(config.get("flow_backend", "RAFT"))
-    _lo = _fc.min_flow_div(_want, width, height)
-    if fscale < _lo - 1e-6:
-        print(f"  [{mode}] WARNING: downscale={fscale:.2f} is below the limit "
-              f"{_lo:.2f} for {_fc.backend_label(_want)} at {width}x{height}.")
-        print(f"  [{mode}]   ({width*height/max(fscale,1e-6)**2/1e6:.2f} Mpx "
-              f"input vs. {_fc.BACKENDS[_want].max_pixels/1e6:.2f} Mpx budget "
-              f"-- expect an out-of-memory abort.)")
-        print(f"  [{mode}]   Raise downscale in the recipe, or run this scene "
-              f"with flow_backend DIS.")
+    _lo = _fc.min_flow_div(_want, width, height, radius)
+    if _lo is None or fscale < _lo - 1e-6:
+        print(f"  [{mode}] WARNING: {_fc.backend_label(_want)} at "
+              f"{width}x{height}, context +-{radius}, downscale {fscale:.2f} "
+              f"does not fit into VRAM -- expect an out-of-memory abort.")
+        if _lo is None:
+            print(f"  [{mode}]   No downscale fits at this context. Lower "
+                  f"context, or run this scene with flow_backend DIS.")
+        else:
+            print(f"  [{mode}]   Raise downscale to {_lo:.2f} or more, lower "
+                  f"context, or run this scene with flow_backend DIS.")
     if meta["fmt"] == "video":
         print(f"  [{mode}] Codec: {meta['codec']}")
     print(f"  [{mode}] -> {out_dir}")

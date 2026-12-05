@@ -464,6 +464,7 @@ class Status(QWidget):
         self.last_reason = ""
         self.backend = ""
         self.backend_warn = False
+        self.vram = ""
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
         self._relayout()
@@ -473,9 +474,9 @@ class Status(QWidget):
         self._row = fm.height()
         self._gap = max(2, fm.height() // 5)
         self._pad = max(4, fm.height() // 3)
-        self._lab_w = fm.horizontalAdvance("Flow") + fm.height()
+        self._lab_w = fm.horizontalAdvance("VRAM") + fm.height()
         self._bar_h = max(3, fm.height() // 5)
-        rows = 1
+        rows = 2 if self.vram else 1
         need = (self._pad
                 + 2 * (self._row + self._gap)
                 + self._bar_h + self._gap
@@ -506,6 +507,15 @@ class Status(QWidget):
     def stop(self):
         self._timer.stop()
         self._t0 = None
+        self.update()
+
+    def set_vram(self, text):
+        text = text or ""
+        if text == self.vram:
+            return
+        self.vram = text
+        self._relayout()
+        self.updateGeometry()
         self.update()
 
     def set_state(self, backend=None, backend_warn=False):
@@ -567,6 +577,8 @@ class Status(QWidget):
         rows = []
         if self.backend:
             rows.append(("Flow", self.backend, self.backend_warn))
+        if self.vram:
+            rows.append(("VRAM", self.vram, True))
         lw = self._lab_w
         for label, val, warn in rows:
             p.setPen(QPen(QColor(125, 131, 139)))
@@ -614,6 +626,18 @@ class Worker(QObject):
             job.msec = (time.time() - t0) * 1000.0
             self.done.emit(data, job, job.serial)
         except Exception as e:
+            if type(e).__name__ == "OutOfMemoryError" or \
+                    "out of memory" in str(e).lower():
+                try:
+                    import torch
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                fcore.log("flowQt", "out of GPU memory -- raise downscale "
+                                    "or lower context")
+                self.failed.emit("out of GPU memory \u2014 raise downscale "
+                                 "or lower context")
+                return
             import traceback
             traceback.print_exc()
             self.failed.emit(f"{type(e).__name__}: {e}")
@@ -3194,6 +3218,8 @@ class Main(QMainWindow):
 
     def _param_changed(self, key, value):
         self.cfg[key] = value
+        if key == "context":
+            self._sync_flow_div_range()
         self._sync_dirty()
         if key == "sharp_amount":
             self._sync_e_enabled()
@@ -3318,18 +3344,29 @@ class Main(QMainWindow):
         if p is None:
             return
         key = str(self.cfg.get("flow_backend", fcore.DEFAULT_BACKEND))
+        ctx = int(self.cfg.get("context", fcore.DEFAULT_CONFIG["context"]))
         w = h = 0
         if self.data is not None and self.data.get("input") is not None:
             h, w = self.data["input"].shape[:2]
-        lo = fcore.min_flow_div(key, w, h)
+        elif self._frame_size:
+            h, w = self._frame_size[:2]
+        if not w or not h:
+            return
+        lo = fcore.min_flow_div(key, w, h, ctx)
+        if lo is None:
+            self.busy.set_vram(f"batch does not fit (context \u00b1{ctx})")
+            return
+        self.busy.set_vram("")
+        old = float(self.cfg.get("downscale",
+                                 fcore.DEFAULT_CONFIG["downscale"]))
         p.set_lo(lo)
-        if float(self.cfg.get("downscale",
-                              fcore.DEFAULT_CONFIG["downscale"])) < lo:
+        if old < lo - 1e-9:
             self.cfg["downscale"] = lo
             p.set_value(lo)
             self.statusBar().showMessage(
                 f"downscale raised to {lo:g} \u2014 {fcore.backend_label(key)} "
-                f"at {w}x{h} does not fit below that", 8000)
+                f"at {w}x{h} with context \u00b1{ctx} does not fit below "
+                f"that", 8000)
 
     def _sync_backend_ui(self):
         eff, want = fcore.resolve_backend(self.cfg, None)
@@ -3484,6 +3521,7 @@ class Main(QMainWindow):
         self._sync_mode_labels()
         self._sync_backend_ui()
         self._sync_derived_ui()
+        self._sync_flow_div_range()
         self._sync_dirty()
         if dispatch:
             self._dispatch(fcore._TIER_FLOW, label)
@@ -3935,6 +3973,7 @@ class Main(QMainWindow):
 
         self._sync_diag_enabled(self._current_view())
         self._update_status_state()
+        self._sync_flow_div_range()
         self._dispatch(fcore._TIER_FLOW, "loaded")
 
     def _export(self):
