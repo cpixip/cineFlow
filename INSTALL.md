@@ -121,7 +121,7 @@ The banner tells you what the program found:
 ```
 [RAFT] not available -- install PyTorch + torchvision
 [RAFT]   ModuleNotFoundError("No module named 'torchvision'")
-[flowQt] 2.2  --  Python 3.12.3, numpy 2.1.3, OpenCV 4.10.0
+[flowQt] 3.0  --  Python 3.12.3, numpy 2.1.3, OpenCV 4.10.0
 [flowQt] flow: DIS  (unavailable: RAFT)
 ```
 
@@ -321,10 +321,8 @@ cineFlow is deliberately quiet about your disk. It writes:
 - whatever you capture with `p`, as a PNG in a `_snapshots` folder
   next to your material.
 - the output of a batch run, in the output folder you name on the
-  command line — or, if you name none, in a `results` folder next to
-  your material. Either way the run itself goes into a sub-folder
-  named after the moment it started, together with a run log
-  recording the numbers that produced it — `cineflow_run.json` inside
-  a scene folder, `<name>_cineflow_run.json` beside a video file.
+  command line (MANUAL.md, 2.3.A), together with a run log recording
+  the numbers that produced it — `cineflow_run.json` inside a scene
+  folder, `<name>_cineflow_run.json` beside a video file.
 
 Your original material is never touched.
