@@ -53,7 +53,7 @@ frames. These are kept apart.
 
 Both use the same computation, so what you tune in flowQt is what the batch produces.
 
-The standard exchange format is a directory of 16 bit TIFF files, but the software package can also operate on normal video files, writing FFV1, ProRes 4444 and 4444 XQ, or H.264.
+The standard exchange format is a directory of 16 bit TIFF files, named by the frame's position in the timeline, so that the result goes back where it came from. Chapter 9 of the manual describes the round trip with DaVinci Resolve. The software package can also operate on normal video files, writing FFV1, ProRes 4444 and 4444 XQ, or H.264.
 
 Also in this repository: **compareQt.py**, a small viewer for putting two
 versions of the same scene side by side — split, side by side, or with the
@@ -74,9 +74,15 @@ You need Python 3.11 or newer and four packages; INSTALL.md has the
 details. Everything runs on the CPU; a CUDA GPU is optional and makes
 it a great deal faster.
 
+Put all scripts in one folder. One of them, `cinemedia.py`, is shared
+with the other cineTools, and each tool comes with its own copy. If
+Python loads an older copy of a file — from another folder earlier in
+its search path, for instance — the programs say so at start and name
+the file.
+
 ## Status
 
-This is version 2.2 of the software: working software that one person uses on his own films, published in the hope that it is useful to others.
+This is version 3.0 of the software: working software that one person uses on his own films, published in the hope that it is useful to others.
 
 Some parts of the program — the dust removal modes in particular —
 work but have had far less attention than the degraining itself.

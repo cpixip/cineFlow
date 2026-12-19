@@ -55,7 +55,48 @@ from PyQt5.QtWidgets import (QApplication, QComboBox,
                              QStatusBar, QStyle, QStyleOptionSlider,
                              QTabWidget, QVBoxLayout, QWidget)
 
-import flowcore as fcore
+_NEED = (("cineflow_defaults", (3, 0)), ("cineio", (3, 0)),
+         ("flowcore", (3, 0)), ("cinemedia", (1, 0)))
+
+def _stale_files(need=_NEED):
+    out = []
+    for name, ver in need:
+        mod = sys.modules.get(name)
+        if mod is None:
+            continue
+        try:
+            have = tuple(int(v) for v in str(getattr(mod, "VERSION", "0")).split(".")[:2])
+        except ValueError:
+            have = (0,)
+        if have < ver:
+            out.append("%s  (version %s, %s or newer needed)"
+                       % (getattr(mod, "__file__", name), getattr(mod, "VERSION", "none"),
+                          ".".join(str(v) for v in ver)))
+    return out
+
+def _loaded_files(need=_NEED):
+    import importlib.util
+    out = []
+    for name, _ in need:
+        try:
+            spec = importlib.util.find_spec(name)
+        except (ImportError, ValueError):
+            spec = None
+        out.append(spec.origin if spec and spec.origin else name + " (not found)")
+    return out
+
+def _fatal(prog, text):
+    global _APP
+    text = str(text).strip()
+    _APP = QApplication.instance() or QApplication(sys.argv)
+    QMessageBox.critical(None, prog, text)
+    sys.exit("\n" + text + "\n")
+
+try:
+    import flowcore as fcore
+except ImportError as _e:
+    _fatal("flowQt", "flowQt: %s\nProbably an older copy of a file of this package was loaded:\n   %s"
+          % (_e, "\n   ".join(_loaded_files())))
 
 import cv2
 import numpy as np
@@ -68,8 +109,14 @@ else:
     os.environ.pop("QT_QPA_PLATFORM_PLUGIN_PATH", None)
 
 from cineflow_defaults import SCENE_PARAMS, VERSION
-from cineio import scene_config_path, safe_name, imwrite_unicode
+from cineio import scene_config_path, imwrite_unicode
+import cinemedia as cm
 import cineio
+
+_old = _stale_files()
+if _old:
+    _fatal("flowQt", "flowQt: older files were loaded -- replace them with the ones delivered "
+          "with flowQt, or remove the old copies:\n   " + "\n   ".join(_old))
 
 _SCRIPT = os.path.basename(__file__)
 
@@ -102,6 +149,7 @@ def _rgb_shadow(d, ev):
     return cv2.cvtColor(_u8(_shadow_lut(ev)[i]), cv2.COLOR_RGB2BGR)
 
 RESULT_VIEW = "output"
+COPY = "copy"
 
 VIRTUAL_VIEWS = {
     "flow_fw_rel":        "flow_fw",
@@ -120,6 +168,7 @@ DISPLAY = {
     RESULT_VIEW:         _rgb,
     "output_best":      _rgb,
     "output_dustA":   _rgb,
+    "output_copy":    _rgb,
     "input":                 _rgb,
     "nbr_warped":      _rgb,
     "nbr_warped_trust": _rgb,
@@ -176,6 +225,7 @@ VIEW_LABEL = {
     "output_best":       "Output (best)",
     "output_dustA":    "Output (dustA)",
     "output_dustB":   "Output (dustB)",
+    "output_copy":    "Output (copy)",
     "input":             "Input",
     "nbr_warped":         "Neighbour (warped)",
     "nbr_warped_trust":   "Neighbour \u00d7 trust",
@@ -1449,10 +1499,10 @@ class Param(QWidget):
         return self._val()
 
 class _TiffSeqWriter:
-    def __init__(self, dir_path, prefix):
+
+    def __init__(self, dir_path):
         self._dir = dir_path
-        self._prefix = prefix
-        self._n = 0
+        self._last = None
         self._ok = True
         self._tiff = None
         try:
@@ -1468,9 +1518,11 @@ class _TiffSeqWriter:
     def isOpened(self):
         return self._ok
 
-    def write(self, frame_bgr):
-        self._n += 1
-        path = os.path.join(self._dir, f"{self._prefix}_{self._n:06d}.tiff")
+    def write(self, frame_bgr, number=None):
+        if number is None or (self._last is not None and number <= self._last):
+            number = 0 if self._last is None else self._last + 1
+        self._last = number
+        path = os.path.join(self._dir, cm.frame_name(number))
         rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
         if self._tiff is not None:
             with open(path, "wb") as fh:
@@ -1530,7 +1582,7 @@ class AutoplayRecorder:
         self.b_record.setCheckable(True)
         self.b_record.setToolTip("Start/stop recording (key u).\n"
                                  "mp4: <scene>/_clips/clip_NNN.mp4 (18 fps).\n"
-                                 "tif: <scene>/_clips/clip_NNN/<scene>_NNNNNN.tiff\n"
+                                 "tif: <scene>/_clips/clip_NNN/frame_NNNNNNNN.tif\n"
                                  "     (image sequence, lossless, cineFlow layout).\n"
                                  "With autoplay = the whole sequence.")
         self.b_record.setStyleSheet(
@@ -1622,12 +1674,11 @@ class AutoplayRecorder:
         self.fmt = self.cb_rec_mode.currentText()
 
         if self.fmt == "tif":
-            scene = safe_name(os.path.basename(os.path.normpath(base)))
             n = 1
             while os.path.exists(os.path.join(out, f"clip_{n:03d}")):
                 n += 1
             self.path = os.path.join(out, f"clip_{n:03d}")
-            self.writer = _TiffSeqWriter(self.path, scene)
+            self.writer = _TiffSeqWriter(self.path)
             if not self.writer.isOpened():
                 self.m.statusBar().showMessage(
                     f"Recording failed (folder?): {self.path}", 6000)
@@ -1651,13 +1702,20 @@ class AutoplayRecorder:
         self.start_idx = self.m.idx
         self.view_key = self.m._current_view()
         self.rec_shadow = {self.m.shadow_ev}
-        self.writer.write(frame)
+        self._write(frame)
         self.count = 1
         self.written_idx = self.m.idx
         self._sync_rec_ui()
         self.m.statusBar().showMessage(
             f"recording: {os.path.basename(self.path)} "
             f"({w}x{h} @ {fps_note}) -- 'u' stops", 6000)
+
+    def _write(self, frame):
+        if self.fmt == "tif":
+            nums = getattr(self.m.files, "numbers", None)
+            self.writer.write(frame, nums[self.m.idx] if nums else self.m.idx)
+        else:
+            self.writer.write(frame)
 
     def _record_current(self):
         if self.m.idx == self.written_idx:
@@ -1667,7 +1725,7 @@ class AutoplayRecorder:
             return
         if (frame.shape[1], frame.shape[0]) != self.size:
             frame = cv2.resize(frame, self.size, interpolation=cv2.INTER_AREA)
-        self.writer.write(frame)
+        self._write(frame)
         self.count += 1
         self.written_idx = self.m.idx
         self.rec_shadow.add(self.m.shadow_ev)
@@ -1683,7 +1741,8 @@ class AutoplayRecorder:
             cineio.write_run_record(
                 self.path, self.m.cfg, scene, self.m.folder,
                 f"flowQt {__version__}",
-                runner={"path": "flowQt/rec", "flow": eff,
+                runner={"path": "flowQt/rec",
+                        "flow": COPY if self.m._is_copy() else eff,
                         "format": self.fmt, "capture": "screen, 8 bit"
                         + _shadow_note(self.rec_shadow)},
                 frames=self.count,
@@ -2393,9 +2452,7 @@ class Main(QMainWindow):
         self.cb_backend.setFocusPolicy(Qt.NoFocus)
         for k in fcore.ALL_BACKENDS:
             self.cb_backend.addItem(fcore.backend_label(k), k)
-        i = self.cb_backend.findData(str(self.cfg.get("flow_backend",
-                                                      fcore.DEFAULT_BACKEND)))
-        self.cb_backend.setCurrentIndex(max(0, i))
+        self._select_backend_entry()
         self.cb_backend.currentIndexChanged.connect(self._backend_changed)
 
         self.sp_off = CenterSlider(Qt.Horizontal)
@@ -2589,7 +2646,7 @@ class Main(QMainWindow):
         mrow.addWidget(QLabel("mode"))
         self.cb_mode = QComboBox()
         self.cb_mode.setFocusPolicy(Qt.NoFocus)
-        self.cb_mode.addItems(["best", "dustA", "dustB"])
+        self.cb_mode.addItems(["best", "dustA", "dustB", COPY])
         self.cb_mode.setCurrentText(self.cfg.get("mode", "best"))
         self.cb_mode.setToolTip(
             "best  = trust-weighted fusion (the normal case).\n"
@@ -2599,7 +2656,9 @@ class Main(QMainWindow):
             "        longer vote on itself, and committee disagreement\n"
             "        protects it where the flow estimator struggles.\n\n"
             "dustA is generally the slightly better performer; dustB is the\n"
-            "alternative for scenes where A removes too much. Try and test.")
+            "alternative for scenes where A removes too much. Try and test.\n"
+            "copy  = no processing: the frame passes through unchanged\n"
+            "        (titles and other material that needs no treatment).")
         self.cb_mode.currentTextChanged.connect(self._mode_changed)
         mrow.addWidget(self.cb_mode, 1)
         lA.addLayout(mrow)
@@ -2860,6 +2919,8 @@ class Main(QMainWindow):
         try:
             os.makedirs(out, exist_ok=True)
             eff, _want = fcore.resolve_backend(self.cfg, None)
+            if self._is_copy():
+                eff = COPY
             tag = (f"f{self.idx+1:05d}_{key}"
                    f"_{eff}_{self.cfg.get('mode', 'best')}"
                    f"_sc{self.cfg['downscale']:g}"
@@ -2895,8 +2956,12 @@ class Main(QMainWindow):
 
     def _result_key(self):
         return {"dustA": "output_dustA",
-                "dustB": "output_dustB"}.get(
+                "dustB": "output_dustB",
+                COPY: "output_copy"}.get(
                     self.cfg.get("mode", "best"), "output_best")
+
+    def _is_copy(self):
+        return str(self.cfg.get("mode", "best")) == COPY
 
     def _needs_dustA(self):
         return self.cfg.get("mode", "best") == "dustA"
@@ -3111,7 +3176,10 @@ class Main(QMainWindow):
             self.cb_filter.setCurrentIndex(1 - self.cb_filter.currentIndex())
         elif k == Qt.Key_R:
             n = self.cb_backend.count()
-            if n > 1:
+            if self._is_copy():
+                self.statusBar().showMessage(
+                    "mode copy uses no flow method", 2000)
+            elif n > 1:
                 self.cb_backend.setCurrentIndex(
                     (self.cb_backend.currentIndex() + 1) % n)
             else:
@@ -3167,7 +3235,7 @@ class Main(QMainWindow):
     def _dispatch(self, tier, reason):
         if not self.files:
             return
-        if tier != fcore._TIER_FLOW and self.data is None:
+        if tier != fcore._TIER_FLOW and (self.data is None or self._is_copy()):
             tier = fcore._TIER_FLOW
         self._serial += 1
         self.worker.set_latest(self._serial)
@@ -3339,9 +3407,19 @@ class Main(QMainWindow):
         self._sync_flow_div_range()
         self._dispatch(fcore._TIER_FLOW, f"backend={key}")
 
+    def _select_backend_entry(self):
+        key = str(self.cfg.get("flow_backend", fcore.DEFAULT_BACKEND))
+        i = self.cb_backend.findData(key)
+        self.cb_backend.blockSignals(True)
+        self.cb_backend.setCurrentIndex(max(0, i))
+        self.cb_backend.blockSignals(False)
+
     def _sync_flow_div_range(self):
         p = self.params.get("downscale")
         if p is None:
+            return
+        if self._is_copy():
+            self.busy.set_vram("")
             return
         key = str(self.cfg.get("flow_backend", fcore.DEFAULT_BACKEND))
         ctx = int(self.cfg.get("context", fcore.DEFAULT_CONFIG["context"]))
@@ -3370,7 +3448,12 @@ class Main(QMainWindow):
 
     def _sync_backend_ui(self):
         eff, want = fcore.resolve_backend(self.cfg, None)
-        if eff != want:
+        if self._is_copy():
+            self.cb_backend.setStyleSheet("")
+            self.cb_backend.setToolTip(
+                "Not used in mode copy -- the frame passes through unchanged.\n"
+                "The flow method is kept for when you switch back.")
+        elif eff != want:
             self.cb_backend.setStyleSheet("color:#e08a3a; font-weight:600;")
             need = ("PyTorch" if fcore.backend_is_gpu(want)
                     else "opencv-python")
@@ -3453,16 +3536,19 @@ class Main(QMainWindow):
             nr = step.get("run", i + 1)
             pr = step.get("params") or {}
             flow = pr.get("flow_backend", "?")
-            txt = (f"{pr.get('mode', '?')}, {flow}, "
-                   f"downscale {pr.get('downscale', '?')}, "
-                   f"context {pr.get('context', '?')}")
-            amt = pr.get("sharp_amount")
-            if amt is not None:
-                txt += (", enhance off" if float(amt) == 0 else
-                        f", {pr.get('detail_filter', '?')} amount {amt:g}")
-            ran = (step.get("runner") or {}).get("flow")
-            if ran and ran != flow:
-                txt += f"   [ran as {ran}]"
+            if pr.get("mode") == COPY:
+                txt = COPY
+            else:
+                txt = (f"{pr.get('mode', '?')}, {flow}, "
+                       f"downscale {pr.get('downscale', '?')}, "
+                       f"context {pr.get('context', '?')}")
+                amt = pr.get("sharp_amount")
+                if amt is not None:
+                    txt += (", enhance off" if float(amt) == 0 else
+                            f", {pr.get('detail_filter', '?')} amount {amt:g}")
+                ran = (step.get("runner") or {}).get("flow")
+                if ran and ran != flow:
+                    txt += f"   [ran as {ran}]"
             when = str(step.get("time", ""))[:10]
             items.append(f"run {nr}:  {txt}" + (f"   ({when})" if when else ""))
         text, ok = QInputDialog.getItem(
@@ -3518,6 +3604,7 @@ class Main(QMainWindow):
             msg = f"{label}: unknown values IGNORED: {', '.join(unknown)}"
             fcore.log("recipe", msg)
             self.statusBar().showMessage(msg, 8000)
+        self._select_backend_entry()
         self._sync_mode_labels()
         self._sync_backend_ui()
         self._sync_derived_ui()
@@ -3541,8 +3628,17 @@ class Main(QMainWindow):
             {k: fcore.DEFAULT_CONFIG[k] for k in SCENE_PARAMS}, "Default")
 
     def _mode_changed(self, mode):
+        was_copy = self._is_copy()
         self.cfg["mode"] = mode
         self._sync_mode_labels()
+        if was_copy or mode == COPY:
+            self._sync_backend_ui()
+            self._sync_flow_div_range()
+            self._update_status_state()
+            self._sync_e_enabled()
+            self._sync_dirty()
+            self._dispatch(fcore._TIER_FLOW, f"mode={mode}")
+            return
 
         have = (self.data is not None
                 and self._mode_key(RESULT_VIEW) in self.data
@@ -3570,6 +3666,15 @@ class Main(QMainWindow):
         return bool(self.data.get("_warped_neighbors"))
 
     def _sync_e_enabled(self):
+        copy = self._is_copy()
+        for w in self.params.values():
+            w.setEnabled(not copy)
+        if getattr(self, "cb_backend", None) is not None:
+            self.cb_backend.setEnabled(not copy)
+        if copy:
+            if hasattr(self, "cb_filter"):
+                self.cb_filter.setEnabled(False)
+            return
         e_on = float(self.cfg.get("sharp_amount", 0.0)) > 0.0
         for k in ("sharp_base", "sharp_full", "sharp_gamma", "detail_sigma"):
             w = self.params.get(k)
@@ -3733,13 +3838,18 @@ class Main(QMainWindow):
         if data_key(key) not in self.data:
             off = int(self.cfg.get("_neighbor_offset", 1))
             j = self.idx + off
-            if not (0 <= j < len(self.files)):
+            if not self._is_copy() and not (0 <= j < len(self.files)):
                 self.canvas.show_message(
                     f"Test neighbour In{off:+d} would be frame {j+1} \u2014 "
                     f"outside the scene (1\u2026{len(self.files)}).\n\n"
                     f"Reduce the offset, or pick another frame.")
                 self.statusBar().showMessage(
                     f"neighbour In{off:+d} is outside the scene", 5000)
+            elif self._is_copy():
+                self.canvas.show_message(
+                    f"View \u201c{key}\u201d does not exist in copy mode "
+                    f"\u2014 the frame passes through unchanged.\n\n"
+                    f"Input and Output show it.")
             else:
                 self.canvas.show_message(
                     f"View \u201c{key}\u201d is not computed for this "
@@ -3764,8 +3874,9 @@ class Main(QMainWindow):
 
     def _update_status_state(self):
         eff, want = fcore.resolve_backend(self.cfg, None)
-        warn = (eff != want)
-        shown = f"{want} \u2192 {eff} !" if warn else want
+        warn = (eff != want) and not self._is_copy()
+        shown = (COPY if self._is_copy() else
+                 f"{want} \u2192 {eff} !" if warn else want)
 
         self.busy.set_state(backend=shown, backend_warn=warn)
 
@@ -3877,6 +3988,20 @@ class Main(QMainWindow):
             self._load_folder(dlg.selectedFiles()[0])
 
     def _load_folder(self, d):
+        if os.path.isdir(d):
+            lay = cm.scan(d)
+            if lay.mode == "loose":
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Warning)
+                box.setWindowTitle("Not a valid project")
+                box.setText(lay.loose_message())
+                use = box.addButton(f"Use only the {len(lay.loose)} frame(s) "
+                                    f"in the folder", QMessageBox.AcceptRole)
+                cancel = box.addButton(QMessageBox.Cancel)
+                box.setDefaultButton(cancel)
+                box.exec_()
+                if box.clickedButton() is not use:
+                    return
         try:
             src = fcore.open_source(d)
         except Exception as e:
@@ -3913,7 +4038,8 @@ class Main(QMainWindow):
         _nm = os.path.basename(str(d).rstrip("/\\")) or str(d)
         _hw = getattr(self, "_frame_size", None)
         _sz = f", {_hw[1]}x{_hw[0]}" if _hw else ""
-        _basis = (f"{self.cfg.get('mode', 'best')}, "
+        _basis = (COPY if self._is_copy() else
+                  f"{self.cfg.get('mode', 'best')}, "
                   f"{self.cfg.get('flow_backend', '?')}, "
                   f"context=+-{self.cfg.get('context', '?')}")
         _cfg_txt = ("cineflow.json found" if os.path.isfile(p)
@@ -4009,7 +4135,8 @@ class Main(QMainWindow):
         if mark_saved:
             self._saved_cfg = self._recipe_dict()
             self._sync_dirty()
-            _b = (f"{cfg.get('mode', '?')}, {cfg.get('flow_backend', '?')}, "
+            _b = (COPY if cfg.get("mode") == COPY else
+                  f"{cfg.get('mode', '?')}, {cfg.get('flow_backend', '?')}, "
                   f"r=\u00b1{cfg.get('context', '?')}")
             self.statusBar().showMessage(
                 f"config written ({_b}) \u2014 {path}", 6000)

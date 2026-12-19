@@ -2,7 +2,9 @@
 # flowQt writes this on exit: your input folder, your view cycle, your slots.
 # It is created from DEFAULT_CYCLE on first start, so nothing is missing
 # without it.
+
 flowQt_settings.json
+*_settings.json
 
 # Recipes belong next to the material, not here.
 cineflow.json

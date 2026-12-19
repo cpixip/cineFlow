@@ -15,32 +15,84 @@
 
 
 import json
+import math
 import os
-import re
 import subprocess
 import sys
+import threading
 import time
+from collections import OrderedDict
+from concurrent.futures import Future, ThreadPoolExecutor
 
 import cv2
 import numpy as np
 
 try:
-    from PyQt5.QtCore import Qt, QTimer, QPoint
+    from PyQt5.QtCore import Qt, QTimer, QPoint, QEvent, QRectF, pyqtSignal
     from PyQt5.QtGui import QImage, QPixmap, QPainter, QPalette, QColor
     from PyQt5.QtWidgets import (
         QApplication, QMainWindow, QWidget, QLabel, QLineEdit, QPushButton,
-        QVBoxLayout, QHBoxLayout, QRadioButton, QButtonGroup,
-        QSpinBox, QComboBox, QSlider, QFileDialog, QGroupBox, QCheckBox,
+        QVBoxLayout, QHBoxLayout, QGridLayout, QRadioButton, QButtonGroup,
+        QSpinBox, QDoubleSpinBox, QAbstractSpinBox, QComboBox, QSlider,
+        QFileDialog, QGroupBox, QCheckBox,
         QSizePolicy, QMessageBox, QProgressBar)
 except ImportError:
     sys.exit("\ncompareQt: PyQt5 is not installed.\n         pip install PyQt5\n")
 
-import flowcore as fcore
-import cineio
-from cineflow_defaults import VIDEO_EXTS, IMAGE_EXTS
+_NEED = (("cineflow_defaults", (3, 0)), ("cineio", (3, 0)),
+         ("flowcore", (3, 0)), ("cinemedia", (1, 0)))
 
-VERSION = "0.1"
+def _stale_files(need=_NEED):
+    out = []
+    for name, ver in need:
+        mod = sys.modules.get(name)
+        if mod is None:
+            continue
+        try:
+            have = tuple(int(v) for v in str(getattr(mod, "VERSION", "0")).split(".")[:2])
+        except ValueError:
+            have = (0,)
+        if have < ver:
+            out.append("%s  (version %s, %s or newer needed)"
+                       % (getattr(mod, "__file__", name), getattr(mod, "VERSION", "none"),
+                          ".".join(str(v) for v in ver)))
+    return out
+
+def _loaded_files(need=_NEED):
+    import importlib.util
+    out = []
+    for name, _ in need:
+        try:
+            spec = importlib.util.find_spec(name)
+        except (ImportError, ValueError):
+            spec = None
+        out.append(spec.origin if spec and spec.origin else name + " (not found)")
+    return out
+
+def _fatal(prog, text):
+    global _APP
+    text = str(text).strip()
+    _APP = QApplication.instance() or QApplication(sys.argv)
+    QMessageBox.critical(None, prog, text)
+    sys.exit("\n" + text + "\n")
+
+try:
+    import flowcore as fcore
+    import cineio
+    import cinemedia
+    from cinemedia import VIDEO_EXTS, IMAGE_EXTS
+except ImportError as _e:
+    _fatal("compareQt", "compareQt: %s\nProbably an older copy of a file of this package was loaded:\n   %s"
+          % (_e, "\n   ".join(_loaded_files())))
+
+_old = _stale_files()
+if _old:
+    _fatal("compareQt", "compareQt: older files were loaded -- replace them with the ones delivered "
+          "with compareQt, or remove the old copies:\n   " + "\n   ".join(_old))
+
+VERSION = "0.4"
 DIFF_SCALER = 6
+B_FILL = 96
 LABEL_COLOR = (255, 255, 0)
 LABEL_EDGE = 2
 SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -64,16 +116,18 @@ X264_ARGS = ["-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
              "-color_primaries", "bt709", "-color_trc", "bt709",
              "-movflags", "+faststart"]
 
-_TRAIL_NUM = re.compile(r"(\d+)\s*$")
-
-def frame_key(path):
-    stem = os.path.splitext(os.path.basename(path))[0]
-    m = _TRAIL_NUM.search(stem)
-    name = os.path.basename(path).lower()
-    return (0, int(m.group(1)), name) if m else (1, 0, name)
-
 def to_u8(img):
     return np.clip(img * 255.0 + 0.5, 0, 255).astype(np.uint8)
+
+def raw_to_u8(img):
+    if img.dtype == np.uint8:
+        return img
+    if img.dtype == np.uint16:
+        return cv2.convertScaleAbs(img, alpha=255.0 / 65535.0)
+    if np.issubdtype(img.dtype, np.floating):
+        return to_u8(img)
+    top = float(np.iinfo(img.dtype).max)
+    return to_u8(img.astype(np.float32) / top)
 
 def put_label(img, text, x=20, y=None):
     if not text:
@@ -96,10 +150,33 @@ def diff_image(a, b, scaler, swapped=False):
     diff = np.clip(diff, 0, 255).astype(np.uint8)
     return put_label(diff, f"{'B - A' if swapped else 'A - B'}  x{int(scaler)}")
 
+def place_b(b, size, scale=1.0, dx=0.0, dy=0.0, rot=0.0):
+    w, h = size
+    bh, bw = b.shape[:2]
+    if scale == 1.0 and dx == 0.0 and dy == 0.0 and rot == 0.0:
+        if (bw, bh) == (w, h):
+            return b
+        return cv2.resize(b, (w, h), interpolation=cv2.INTER_AREA)
+    sx, sy = w / bw, h / bh
+    if (bw, bh) != (w, h) and min(sx, sy) * scale < 1.0:
+        b = cv2.resize(b, (w, h), interpolation=cv2.INTER_AREA)
+        sx = sy = 1.0
+    S = np.array([[sx, 0.0, 0.5 * sx - 0.5],
+                  [0.0, sy, 0.5 * sy - 0.5],
+                  [0.0, 0.0, 1.0]])
+    R = cv2.getRotationMatrix2D(((w - 1) / 2.0, (h - 1) / 2.0),
+                                float(rot), float(scale))
+    M = R @ S
+    M[0, 2] += dx
+    M[1, 2] += dy
+    return cv2.warpAffine(b, M, (w, h), flags=cv2.INTER_CUBIC,
+                          borderMode=cv2.BORDER_CONSTANT,
+                          borderValue=(B_FILL, B_FILL, B_FILL))
+
 def compose(layout, a, b, title_a, title_b, scaler=DIFF_SCALER, swapped=False):
     h, w = a.shape[:2]
     if b is None:
-        b = np.full_like(a, 96)
+        b = np.full_like(a, B_FILL)
     if layout == "diffonly":
         return diff_image(a, b, scaler, swapped)
     if layout == "a":
@@ -253,20 +330,67 @@ class SeqOut:
 
 class Source:
 
-    def __init__(self, path):
+    def __init__(self, path, layout):
         self.path = path
-        self.src = fcore.open_source(path)
-        if not self.src:
+        self.layout = layout
+        self.containers = layout.containers
+        if not self.containers:
+            raise ValueError("neither an image folder, nor a video file, nor a "
+                             "project folder with such containers below it")
+        self.positional = layout.has_video
+        self.notes = []
+        if not self.positional:
+            issues = cinemedia.check(layout)
+            bad = [i for i in issues if i.kind in ("no_number", "duplicate", "overlap")]
+            if bad:
+                raise ValueError("the frame numbers are not unique -- frames "
+                                 "cannot be paired:\n  "
+                                 + "\n  ".join(i.message for i in bad))
+            self.notes = [i.message for i in issues]
+        self._video = {}
+        self.fps = 18.0
+        entries, numbers = [], []
+        for ci, c in enumerate(self.containers):
+            if c.kind == "video":
+                src = fcore.open_source(c.path)
+                self._video[ci] = src
+                if ci == min(self._video):
+                    self.fps = float(getattr(src, "fps", 0) or 18.0)
+                entries += [(ci, k) for k in range(len(src))]
+            else:
+                entries += [(ci, k) for k in range(len(c))]
+                numbers += c.numbers
+        if self.positional:
+            numbers = list(range(len(entries)))
+        else:
+            order = sorted(range(len(entries)), key=numbers.__getitem__)
+            entries = [entries[i] for i in order]
+            numbers = [numbers[i] for i in order]
+        if not entries:
             raise ValueError(f"no frames in {path}")
-        if getattr(self.src, "kind", "") == "images":
-            self.src.files = sorted(self.src.files, key=frame_key)
-        self.n = len(self.src)
-        self.fps = float(getattr(self.src, "fps", 0) or 18.0)
+        self.entries, self.numbers = entries, numbers
+        self.index_of = {n: i for i, n in enumerate(numbers)}
+        self.n = len(entries)
         self.record = self._read_record()
-        h, w = self.src[0].shape[:2]
+        h, w = self._read(0).shape[:2]
         self.size = (w, h)
+        self._start_reader()
+
+    @property
+    def kind(self):
+        if self.layout.mode == "project":
+            return "project"
+        return self.containers[0].kind
+
+    def _read(self, i):
+        ci, k = self.entries[i]
+        if ci in self._video:
+            return to_u8(self._video[ci][k])
+        return raw_to_u8(cinemedia.read_frame(self.containers[ci].files[k]))
 
     def _read_record(self):
+        if self.layout.mode != "flat":
+            return None
         p = cineio.record_path(self.path)
         if not os.path.isfile(p):
             return None
@@ -288,71 +412,162 @@ class Source:
         return os.path.basename(p) if os.path.isdir(p) \
             else os.path.splitext(os.path.basename(p))[0]
 
-    def frame(self, i, size=None):
-        if i < 0 or i >= self.n:
-            return None
-        img = to_u8(self.src[i])
-        if size is not None and (img.shape[1], img.shape[0]) != size:
-            img = cv2.resize(img, size, interpolation=cv2.INTER_AREA)
-        return img
+    U8_KEEP = 6
+
+    def _start_reader(self):
+        self._lock = threading.Lock()
+        self._u8 = OrderedDict()
+        self._pending = {}
+        self.read_ms = None
+        self._exec = ThreadPoolExecutor(max_workers=1)
+
+    def _load(self, i):
+        try:
+            t0 = time.perf_counter()
+            img = self._read(i)
+            dt = (time.perf_counter() - t0) * 1000.0
+            self.read_ms = dt if self.read_ms is None else \
+                0.7 * self.read_ms + 0.3 * dt
+            with self._lock:
+                self._u8[i] = img
+                self._u8.move_to_end(i)
+                while len(self._u8) > self.U8_KEEP:
+                    self._u8.popitem(last=False)
+            return img
+        finally:
+            with self._lock:
+                self._pending.pop(i, None)
+
+    def frame_async(self, i):
+        with self._lock:
+            hit = None
+            if 0 <= i < self.n:
+                hit = self._u8.get(i)
+                if hit is not None:
+                    self._u8.move_to_end(i)
+            if hit is not None or not (0 <= i < self.n):
+                f = Future()
+                f.set_result(hit)
+                return f
+            f = self._pending.get(i)
+            if f is None:
+                f = self._exec.submit(self._load, i)
+                self._pending[i] = f
+            return f
+
+    def frame(self, i):
+        return self.frame_async(i).result()
+
+    def prefetch(self, i):
+        if not (0 <= i < self.n):
+            return
+        with self._lock:
+            for k in [k for k in self._pending if k != i]:
+                if self._pending[k].cancel():
+                    del self._pending[k]
+        self.frame_async(i)
 
     def close(self):
         try:
-            self.src.close()
+            self._exec.shutdown(wait=True, cancel_futures=True)
         except Exception:
             pass
+        for src in self._video.values():
+            try:
+                src.close()
+            except Exception:
+                pass
 
 class Canvas(QWidget):
+
     ZOOMS = (0.0, 1.0, 2.0, 4.0)
+
+    bDragStart = pyqtSignal()
+    bShift = pyqtSignal(float, float)
+    bZoom = pyqtSignal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMinimumSize(320, 200)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self._img = None
-        self._qimg = None
+        self._pix = None
+        self._pix_key = None
+        self.paint_ms = 0.0
         self.zoom_i = 0
         self.pan = QPoint(0, 0)
         self._drag = None
+        self._bdrag = None
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
 
     def set_image(self, rgb):
         self._img = rgb
-        if rgb is None:
-            self._qimg = None
-        else:
-            h, w = rgb.shape[:2]
-            buf = np.ascontiguousarray(rgb)
-            self._qimg = QImage(buf.data, w, h, 3 * w, QImage.Format_RGB888).copy()
+        self._pix = self._pix_key = None
         self.update()
 
     def scale(self):
-        if self._qimg is None:
+        if self._img is None:
             return 1.0
         z = self.ZOOMS[self.zoom_i]
         if z > 0:
             return z
-        return min(self.width() / self._qimg.width(),
-                   self.height() / self._qimg.height())
+        h, w = self._img.shape[:2]
+        return min(self.width() / w, self.height() / h)
+
+    def _dpr(self):
+        try:
+            return float(self.devicePixelRatioF())
+        except Exception:
+            return 1.0
+
+    def _pixmap(self, s):
+        h, w = self._img.shape[:2]
+        tw, th = w, h
+        if s < 1.0:
+            dpr = self._dpr()
+            tw = max(1, int(round(w * s * dpr)))
+            th = max(1, int(round(h * s * dpr)))
+            if tw >= w:
+                tw, th = w, h
+        if self._pix_key != (tw, th):
+            src = self._img if (tw, th) == (w, h) else \
+                cv2.resize(self._img, (tw, th), interpolation=cv2.INTER_AREA)
+            buf = np.ascontiguousarray(src)
+            self._pix = QPixmap.fromImage(
+                QImage(buf.data, tw, th, 3 * tw, QImage.Format_RGB888))
+            self._pix_key = (tw, th)
+        return self._pix, tw, th
 
     def paintEvent(self, ev):
+        t0 = time.perf_counter()
         p = QPainter(self)
         p.fillRect(self.rect(), Qt.black)
-        if self._qimg is None:
+        if self._img is None:
             p.setPen(Qt.gray)
             p.drawText(self.rect(), Qt.AlignCenter,
                        "drop two sources above -- an image folder or a video file")
             return
         s = self.scale()
-        w, h = int(self._qimg.width() * s), int(self._qimg.height() * s)
-        x = (self.width() - w) // 2 + (self.pan.x() if self.zoom_i else 0)
-        y = (self.height() - h) // 2 + (self.pan.y() if self.zoom_i else 0)
+        h0, w0 = self._img.shape[:2]
+        pix, tw, th = self._pixmap(s)
+        if (tw, th) != (w0, h0):
+            dpr = self._dpr()
+            w, h = tw / dpr, th / dpr
+        else:
+            w, h = w0 * s, h0 * s
+        x = (self.width() - w) / 2 + (self.pan.x() if self.zoom_i else 0)
+        y = (self.height() - h) / 2 + (self.pan.y() if self.zoom_i else 0)
         p.setRenderHint(QPainter.SmoothPixmapTransform, s < 1.0)
-        p.drawPixmap(x, y, w, h, QPixmap.fromImage(self._qimg))
+        p.drawPixmap(QRectF(x, y, w, h), pix, QRectF(0, 0, tw, th))
+        p.end()
+        self.paint_ms = (time.perf_counter() - t0) * 1000.0
 
     def wheelEvent(self, ev):
         d = 1 if ev.angleDelta().y() > 0 else -1
+        if ev.modifiers() & Qt.ControlModifier:
+            self.bZoom.emit(d)
+            return
         self.zoom_i = max(0, min(len(self.ZOOMS) - 1, self.zoom_i + d))
         if self.zoom_i == 0:
             self.pan = QPoint(0, 0)
@@ -360,16 +575,26 @@ class Canvas(QWidget):
 
     def mousePressEvent(self, ev):
         self.setFocus()
-        if ev.button() == Qt.LeftButton:
-            self._drag = ev.pos() - self.pan
+        if ev.button() != Qt.LeftButton:
+            return
+        if ev.modifiers() & Qt.ControlModifier:
+            self._bdrag = ev.pos()
+            self.bDragStart.emit()
+            return
+        self._drag = ev.pos() - self.pan
 
     def mouseMoveEvent(self, ev):
-        if self._drag is not None and self.zoom_i:
+        if self._bdrag is not None:
+            d = ev.pos() - self._bdrag
+            s = self.scale() or 1.0
+            self.bShift.emit(d.x() / s, d.y() / s)
+        elif self._drag is not None and self.zoom_i:
             self.pan = ev.pos() - self._drag
             self.update()
 
     def mouseReleaseEvent(self, ev):
         self._drag = None
+        self._bdrag = None
 
     def mouseDoubleClickEvent(self, ev):
         self.zoom_i = 1 if self.zoom_i == 0 else 0
@@ -438,11 +663,19 @@ class Main(QMainWindow):
         self.setWindowTitle(f"compareQt {VERSION}")
         self.a = None
         self.b = None
+        self.pairs = []
+        self._paired = False
         self.idx = 0
         self._cancel = False
         self._rendering = False
         self.settings = self._load_settings()
         self._play_dir, self._play_speed = 0, 1
+        self._play_t0, self._play_n = 0.0, 0
+        self._skipped = 0
+        self._tm = {}
+        self._bdrag0 = (0.0, 0.0)
+        self._ahead = 1
+        self._play_next, self._stride = 1, 1
         self._build()
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
@@ -455,6 +688,9 @@ class Main(QMainWindow):
         v = QVBoxLayout(root)
 
         self.canvas = Canvas()
+        self.canvas.bDragStart.connect(self._b_drag_start)
+        self.canvas.bShift.connect(self._b_drag)
+        self.canvas.bZoom.connect(self._b_zoom)
 
         top = QHBoxLayout()
         self.box_a = DropBox("A", lambda p: self._load("a", p))
@@ -500,17 +736,53 @@ class Main(QMainWindow):
         gl.addWidget(self.diff_scaler, 1)
         side.addWidget(g)
 
-        g = QGroupBox("Offset B")
-        gl = QHBoxLayout(g)
+        g = QGroupBox("Source B: offset and alignment")
+        gl = QGridLayout(g)
+        gl.addWidget(QLabel("frame"), 0, 0)
         self.offset = QSpinBox()
         self.offset.setRange(-100000, 100000)
         self.offset.setToolTip("B frame = A frame + offset.\n"
                                "Proposed from the run log beside B, if there is one.")
         self.offset.valueChanged.connect(self._offset_changed)
-        gl.addWidget(self.offset)
+        gl.addWidget(self.offset, 0, 1)
         self.offset_note = QLabel("")
         self.offset_note.setStyleSheet("color: #8a9099")
-        gl.addWidget(self.offset_note, 1)
+        gl.addWidget(self.offset_note, 0, 2)
+
+        def dsb(lo, hi, step, dec, val, tip):
+            sb = QDoubleSpinBox()
+            sb.setRange(lo, hi)
+            sb.setDecimals(dec)
+            sb.setSingleStep(step)
+            sb.setValue(val)
+            sb.setToolTip(tip)
+            sb.setKeyboardTracking(False)
+            sb.valueChanged.connect(self._geom_changed)
+            return sb
+
+        tip_drag = "\nIn the picture: Ctrl+drag moves B, Ctrl+wheel zooms B."
+        self.sp_bscale = dsb(0.5, 2.0, 0.01, 3, 1.0,
+                             "Zoom of B about the image centre.\n"
+                             "Arrows and wheel step 0.01; type for finer values."
+                             + tip_drag)
+        self.sp_bdx = dsb(-4000.0, 4000.0, 0.5, 1, 0.0,
+                          "Shift of B to the right, in pixels of A." + tip_drag)
+        self.sp_bdy = dsb(-4000.0, 4000.0, 0.5, 1, 0.0,
+                          "Shift of B downwards, in pixels of A." + tip_drag)
+        self.sp_brot = dsb(-2.0, 2.0, 0.05, 2, 0.0,
+                           "Rotation of B about the image centre, in degrees;\n"
+                           "positive = counter-clockwise.")
+        for r, (lbl, sb) in enumerate((("zoom ×", self.sp_bscale),
+                                       ("shift x", self.sp_bdx),
+                                       ("shift y", self.sp_bdy),
+                                       ("rotate °", self.sp_brot)), 1):
+            gl.addWidget(QLabel(lbl), r, 0)
+            gl.addWidget(sb, r, 1)
+        b = QPushButton("reset")
+        b.setToolTip("Zoom 1, no shift, no rotation (the frame offset stays).")
+        b.clicked.connect(self._b_reset)
+        gl.addWidget(b, 1, 2)
+        gl.setColumnStretch(2, 1)
         side.addWidget(g)
 
         g = QGroupBox("Output folder")
@@ -598,6 +870,7 @@ class Main(QMainWindow):
                       "\u00b7 Home/End \u00b7 Up/Down: A \u21c4 B \u00b7 j/k/l: play back / "
                       "stop / play (again: 2\u00d7, 4\u00d7) \u00b7 space: play / pause "
                       "\u00b7 p: snapshot \u00b7 wheel: zoom \u00b7 double-click: fit / 1x "
+                      "\u00b7 Ctrl+drag / Ctrl+wheel: move / zoom B "
                       "\u00b7 Esc: cancel render")
         hint.setStyleSheet("color: #8a9099")
         v.addWidget(hint)
@@ -606,9 +879,24 @@ class Main(QMainWindow):
         for wdg in root.findChildren((QPushButton, QComboBox, QRadioButton,
                                       QCheckBox, QSlider)):
             wdg.setFocusPolicy(Qt.NoFocus)
-        for sb in (self.offset, self.diff_scaler):
+        for sb in (self.offset, self.diff_scaler, self.sp_bscale,
+                   self.sp_bdx, self.sp_bdy, self.sp_brot):
             sb.setFocusPolicy(Qt.ClickFocus)
+            sb.installEventFilter(self)
+            sb.lineEdit().installEventFilter(self)
         self.canvas.setFocus()
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.KeyPress and ev.key() in (
+                Qt.Key_Space, Qt.Key_Return, Qt.Key_Enter):
+            sb = obj if isinstance(obj, QAbstractSpinBox) else obj.parent()
+            if isinstance(sb, QAbstractSpinBox):
+                sb.interpretText()
+                self.canvas.setFocus()
+                if ev.key() == Qt.Key_Space:
+                    self._play_cmd("toggle")
+                return True
+        return super().eventFilter(obj, ev)
 
     def keyPressEvent(self, ev):
         k = ev.key()
@@ -655,8 +943,8 @@ class Main(QMainWindow):
             return
         d = self._out_folder("_snapshots")
         os.makedirs(d, exist_ok=True)
-        j = self.idx + self.offset.value()
-        stem = f"cmp_{self._layout()}_A{self.idx + 1:06d}_B{j + 1:06d}"
+        na, nb = self._numbers(self.idx)
+        stem = f"cmp_{self._layout()}_A{na:08d}" + (f"_B{nb:08d}" if nb is not None else "")
         path = os.path.join(d, stem + ".png")
         k = 1
         while os.path.exists(path):
@@ -666,8 +954,22 @@ class Main(QMainWindow):
         self.status.showMessage(f"snapshot -> {path}")
 
     def _load(self, which, path):
+        layout = cinemedia.scan(path)
+        if layout.mode == "loose":
+            box = QMessageBox(self)
+            box.setWindowTitle("compareQt")
+            box.setIcon(QMessageBox.Warning)
+            box.setText(layout.loose_message())
+            b_flat = box.addButton(f"Use only the {len(layout.loose)} frame(s) "
+                                   f"in the folder", QMessageBox.AcceptRole)
+            b_cancel = box.addButton(QMessageBox.Cancel)
+            box.setDefaultButton(b_cancel)
+            box.exec_()
+            if box.clickedButton() is not b_flat:
+                return
+            layout = layout.as_flat()
         try:
-            src = Source(path)
+            src = Source(path, layout)
         except Exception as e:
             QMessageBox.warning(self, "compareQt", f"Cannot open {path}:\n{e}")
             return
@@ -690,28 +992,42 @@ class Main(QMainWindow):
         if self.b.record is None and self.a.record is None:
             self.offset_note.setText("")
             return
-        off = self.a.frame_start - self.b.frame_start
+        pos = self.b.frame_start - self.a.frame_start
+        if not (0 <= pos < self.a.n):
+            self.offset_note.setText("")
+            return
+        off = self.b.numbers[0] - self.a.numbers[pos]
         self.offset.blockSignals(True)
         self.offset.setValue(off)
         self.offset.blockSignals(False)
         self.offset_note.setText("from run log")
 
-    def _range(self):
+    def _make_pairs(self):
+        self.pairs, self._paired = [], False
         if self.a is None:
-            return 0, 0
-        lo, hi = 0, self.a.n - 1
+            return
         if self.b is not None:
             off = self.offset.value()
-            lo, hi = max(lo, -off), min(hi, self.b.n - 1 - off)
-        if hi < lo:
-            return 0, self.a.n - 1
-        return lo, hi
+            idx = self.b.index_of
+            self.pairs = [(i, idx[n + off]) for i, n in enumerate(self.a.numbers)
+                          if n + off in idx]
+            self._paired = bool(self.pairs)
+        if not self.pairs:
+            self.pairs = [(i, None) for i in range(self.a.n)]
+
+    def _numbers(self, k):
+        ia, ib = self.pairs[k]
+        return self.a.numbers[ia], (self.b.numbers[ib] if ib is not None else None)
+
+    @staticmethod
+    def _num_text(src, n):
+        return f"pos {n}" if src.positional else f"frame {n}"
+
+    def _range(self):
+        return 0, max(0, len(self.pairs) - 1)
 
     def _has_overlap(self):
-        if self.a is None or self.b is None:
-            return False
-        off = self.offset.value()
-        return max(0, -off) <= min(self.a.n - 1, self.b.n - 1 - off)
+        return self._paired
 
     def _offset_changed(self, *_):
         self.offset_note.setText("")
@@ -719,6 +1035,11 @@ class Main(QMainWindow):
         self._redraw()
 
     def _sync_range(self):
+        keep = getattr(self, "_cur_a_num", None)
+        self._make_pairs()
+        if keep is not None and self.pairs:
+            self.idx = next((k for k, (ia, _ib) in enumerate(self.pairs)
+                             if self.a.numbers[ia] >= keep), len(self.pairs) - 1)
         lo, hi = self._range()
         self.slider.blockSignals(True)
         self.slider.setRange(lo, hi)
@@ -742,18 +1063,68 @@ class Main(QMainWindow):
                 rb.setChecked(True)
         self._redraw()
 
-    def _frames(self, i):
-        if self.a is None:
+    def _b_geom(self):
+        return (self.sp_bscale.value(), self.sp_bdx.value(),
+                self.sp_bdy.value(), self.sp_brot.value())
+
+    def _set_b_geom(self, scale=None, dx=None, dy=None, rot=None):
+        for sb, v in ((self.sp_bscale, scale), (self.sp_bdx, dx),
+                      (self.sp_bdy, dy), (self.sp_brot, rot)):
+            if v is not None:
+                sb.blockSignals(True)
+                sb.setValue(v)
+                sb.blockSignals(False)
+        self._redraw()
+
+    def _geom_changed(self, *_):
+        self._redraw()
+
+    def _b_reset(self):
+        self._set_b_geom(1.0, 0.0, 0.0, 0.0)
+        self.canvas.setFocus()
+
+    def _b_drag_start(self):
+        self._bdrag0 = (self.sp_bdx.value(), self.sp_bdy.value())
+
+    def _b_drag(self, tx, ty):
+        self._set_b_geom(dx=self._bdrag0[0] + tx, dy=self._bdrag0[1] + ty)
+
+    def _b_zoom(self, d):
+        sb = self.sp_bscale
+        sb.setValue(sb.value() + d * sb.singleStep())
+
+    def _frames(self, k):
+        if self.a is None or not self.pairs:
             return None, None
-        a = self.a.frame(i)
-        b = self.b.frame(i + self.offset.value(), size=self.a.size) \
-            if self.b is not None else None
+        t0 = time.perf_counter()
+        i, j = self.pairs[k]
+        fa = self.a.frame_async(i)
+        fb = self.b.frame_async(j) if self.b is not None and j is not None else None
+        a = fa.result()
+        raw = fb.result() if fb is not None else None
+        nk = k + self._ahead
+        if 0 <= nk < len(self.pairs):
+            ni, nj = self.pairs[nk]
+            self.a.prefetch(ni)
+            if self.b is not None and nj is not None:
+                self.b.prefetch(nj)
+        t1 = time.perf_counter()
+        b = place_b(raw, self.a.size, *self._b_geom()) \
+            if raw is not None else None
+        self._tm["load"] = (t1 - t0) * 1000.0
+        self._tm["align"] = (time.perf_counter() - t1) * 1000.0
         return a, b
 
     def _composed(self, i):
         a, b = self._frames(i)
         if a is None:
             return None
+        t0 = time.perf_counter()
+        img = self._compose_ab(a, b)
+        self._tm["compose"] = (time.perf_counter() - t0) * 1000.0
+        return img
+
+    def _compose_ab(self, a, b):
         ta, tb = self.box_a.title.text(), self.box_b.title.text()
         swapped = False
         if self.cb_swap.isChecked():
@@ -766,17 +1137,34 @@ class Main(QMainWindow):
 
     def _redraw(self, *_):
         self.canvas.set_image(self._composed(self.idx))
-        n = self.a.n if self.a else 0
-        self.lbl_frame.setText(f"{self.idx + 1} / {n}")
-        msg = f"A {self.idx + 1}"
+        if self.a is None or not self.pairs:
+            self.lbl_frame.setText("0 / 0")
+            return
+        na, nb = self._numbers(self.idx)
+        self._cur_a_num = na
+        self.lbl_frame.setText(f"{self.idx + 1} / {len(self.pairs)}")
+        msg = f"A {self._num_text(self.a, na)}"
         if self.b:
-            j = self.idx + self.offset.value()
-            msg += f"  \u00b7  B {j + 1}" + ("" if 0 <= j < self.b.n else " (out of range)")
+            msg += f"  \u00b7  B {self._num_text(self.b, nb)}" if nb is not None \
+                else "  \u00b7  B none"
             if self._has_overlap():
-                lo, hi = self._range()
-                msg += f"  \u00b7  overlap A {lo + 1}\u2013{hi + 1} ({hi - lo + 1} frames)"
+                msg += (f"  \u00b7  {len(self.pairs)} common frames "
+                        f"(A {self.a.n}, B {self.b.n})")
             else:
-                msg += "  \u00b7  no overlap at this offset"
+                msg += "  \u00b7  no common frame numbers at this offset"
+        notes = [f"{w}: {t}" for w, x in (("A", self.a), ("B", self.b))
+                 if x is not None for t in x.notes]
+        if notes and not self._play_dir:
+            msg += "  \u00b7  NOTE " + "; ".join(notes)
+        if self._play_dir and self._tm:
+            t = self._tm
+            rd = "/".join(f"{x.read_ms:.0f}" if x.read_ms else "-"
+                          for x in (self.a, self.b) if x is not None)
+            msg += (f"  \u00b7  ms: read A/B {rd}, wait {t.get('load', 0):.0f}, "
+                    f"align {t.get('align', 0):.0f}, "
+                    f"compose {t.get('compose', 0):.0f}, "
+                    f"draw {self.canvas.paint_ms:.0f}"
+                    f"  \u00b7  stride {self._stride}, skipped {self._skipped}")
         self.status.showMessage(msg)
 
     def _goto(self, i):
@@ -784,6 +1172,8 @@ class Main(QMainWindow):
         i = max(lo, min(hi, i)) if self.a else 0
         if i == self.idx and self.slider.value() == i:
             return
+        if not self._play_dir and i != self.idx:
+            self._ahead = 1 if i > self.idx else -1
         self.idx = i
         self.slider.blockSignals(True)
         self.slider.setValue(i)
@@ -817,6 +1207,8 @@ class Main(QMainWindow):
 
     def _play_start(self, d, speed):
         self._play_dir, self._play_speed = d, speed
+        self._play_t0, self._play_n, self._skipped = time.perf_counter(), 0, 0
+        self._play_next, self._stride = 1, 1
         self._play_show()
         self._timer.start(0)
 
@@ -827,23 +1219,44 @@ class Main(QMainWindow):
         self._timer.stop()
         self._play_show()
 
+    def _stride_now(self, period):
+        reads = [s.read_ms or 0.0 for s in (self.a, self.b) if s is not None]
+        main = (self._tm.get("align", 0.0) + self._tm.get("compose", 0.0)
+                + self.canvas.paint_ms)
+        cost = max(reads + [main]) / 1000.0
+        return max(1, math.ceil(cost / period - 0.05))
+
     def _tick(self):
         if not self._play_dir or self.a is None:
             return
-        t0 = time.perf_counter()
+        period = 1.0 / max(1.0, self.a.fps)
+        el = time.perf_counter() - self._play_t0
+        due = int(el / period)
+        if due < self._play_next:
+            self._timer.start(max(0, math.ceil(
+                (self._play_next * period - el) * 1000.0)))
+            return
+        k = due - self._play_n
+        self._play_n = due
+        self._stride = self._stride_now(period)
+        self._play_next = due + self._stride
+        self._skipped = (k - 1) * self._play_speed
+        step = self._play_dir * self._play_speed
+        self._ahead = step * self._stride
         lo, hi = self._range()
-        nxt = self.idx + self._play_dir * self._play_speed
+        nxt = self.idx + step * k
         if not (lo <= nxt <= hi):
-            end, start = (hi, lo) if self._play_dir > 0 else (lo, hi)
             if self.cb_loop.isChecked() and hi > lo:
-                nxt = start
+                nxt = lo + (nxt - lo) % (hi - lo + 1)
             else:
+                end = hi if self._play_dir > 0 else lo
                 self._goto(end)
                 self._play_stop()
                 return
         self._goto(nxt)
-        wait = 1000.0 / max(1.0, self.a.fps) - (time.perf_counter() - t0) * 1000.0
-        self._timer.start(max(0, int(wait)))
+        el = time.perf_counter() - self._play_t0
+        self._timer.start(max(0, math.ceil(
+            (self._play_next * period - el) * 1000.0)))
 
     def _browse_out(self):
         p = QFileDialog.getExistingDirectory(self, "Output folder",
@@ -891,6 +1304,7 @@ class Main(QMainWindow):
 
         lo, hi = self._range()
         n = hi - lo + 1
+        self._ahead = 1
         first = even(fit_height(self._composed(lo), height))
         h, w = first.shape[:2]
         try:
@@ -927,7 +1341,7 @@ class Main(QMainWindow):
                     self.slider.setValue(i)
                     self.slider.blockSignals(False)
                     self.canvas.set_image(img)
-                    self.lbl_frame.setText(f"{i + 1} / {self.a.n}")
+                    self.lbl_frame.setText(f"{i + 1} / {len(self.pairs)}")
                     self.progress.setValue(writer.n)
                     self.status.showMessage(
                         f"rendering {writer.n}/{n} \u2026  ({writer.how})")
@@ -977,6 +1391,7 @@ class Main(QMainWindow):
         s["out_dir"] = self.out_dir.text().strip()
         s["swap"] = self.cb_swap.isChecked()
         s["diff_scaler"] = self.diff_scaler.value()
+        s["b_scale"], s["b_dx"], s["b_dy"], s["b_rot"] = self._b_geom()
         try:
             with open(SETTINGS_FILE, "w", encoding="utf-8") as fh:
                 json.dump(s, fh, indent=2)
@@ -997,6 +1412,8 @@ class Main(QMainWindow):
         self.out_dir.setText(s.get("out_dir", ""))
         self.cb_swap.setChecked(bool(s.get("swap", False)))
         self.diff_scaler.setValue(int(s.get("diff_scaler", DIFF_SCALER)))
+        self._set_b_geom(float(s.get("b_scale", 1.0)), float(s.get("b_dx", 0.0)),
+                         float(s.get("b_dy", 0.0)), float(s.get("b_rot", 0.0)))
         for which in ("a", "b"):
             p = s.get(f"path_{which}")
             if p and os.path.exists(p):

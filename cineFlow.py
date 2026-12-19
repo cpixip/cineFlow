@@ -22,7 +22,6 @@ import math
 import subprocess
 import errno
 import os
-import re
 import shutil
 import sys
 import textwrap
@@ -39,9 +38,49 @@ APP_TAG = f"CINEFLOW v{__version__}"
 def _ff(name):
     return cineio.ff(name)
 
-from cineflow_defaults import VIDEO_EXTS, IMAGE_EXTS
-import cineio
-from cineio import scene_config_path, safe_name, SCENE_CONFIG_FILENAME
+_NEED = (("cineflow_defaults", (3, 0)), ("cineio", (3, 0)),
+         ("flowcore", (3, 0)), ("cinemedia", (1, 0)))
+
+def _stale_files(need=_NEED):
+    out = []
+    for name, ver in need:
+        mod = sys.modules.get(name)
+        if mod is None:
+            continue
+        try:
+            have = tuple(int(v) for v in str(getattr(mod, "VERSION", "0")).split(".")[:2])
+        except ValueError:
+            have = (0,)
+        if have < ver:
+            out.append("%s  (version %s, %s or newer needed)"
+                       % (getattr(mod, "__file__", name), getattr(mod, "VERSION", "none"),
+                          ".".join(str(v) for v in ver)))
+    return out
+
+def _loaded_files(need=_NEED):
+    import importlib.util
+    out = []
+    for name, _ in need:
+        try:
+            spec = importlib.util.find_spec(name)
+        except (ImportError, ValueError):
+            spec = None
+        out.append(spec.origin if spec and spec.origin else name + " (not found)")
+    return out
+
+try:
+    import cinemedia as cm
+    from cinemedia import VIDEO_EXTS, IMAGE_EXTS
+    import cineio
+    from cineio import scene_config_path, safe_name, SCENE_CONFIG_FILENAME
+    import flowcore as _flowcore_check
+except ImportError as _e:
+    sys.exit("\ncineFlow: %s\nProbably an older copy of a file of this package was loaded:\n   %s\n"
+             % (_e, "\n   ".join(_loaded_files())))
+_old = _stale_files()
+if _old:
+    sys.exit("\ncineFlow: older files were loaded -- replace them with the ones delivered "
+             "with cineFlow, or remove the old copies:\n   " + "\n   ".join(_old) + "\n")
 
 from cineflow_defaults import DEFAULT_CONFIG, MODES, EPS_GUARD
 
@@ -116,84 +155,70 @@ def load_scene_config(global_config, scene, forced=False):
                   f"(line {e.lineno}, column {e.colno}) -- ignored, global config stays active")
     else:
         src = " + ".join(cfg.get("_config_sources") or []) or "defaults"
+        what = ("copy" if cfg["mode"] == "copy" else
+                f"{cfg['mode']}, {cfg['flow_backend']}, "
+                f"context=+-{cfg['context']}")
         print(f"  [config] no {SCENE_CONFIG_FILENAME} -- using {src} "
-              f"({cfg['mode']}, {cfg['flow_backend']}, "
-              f"context=+-{cfg['context']})")
+              f"({what})")
     return cfg
 
 class Scene:
-    __slots__ = ("kind", "input_path", "rel_path", "name")
+    __slots__ = ("kind", "input_path", "rel_path", "name", "files", "numbers")
 
-    def __init__(self, kind, input_path, rel_path, name):
+    def __init__(self, kind, input_path, rel_path, name, files=None,
+                 numbers=None):
         self.kind = kind
         self.input_path = input_path
         self.rel_path = rel_path
         self.name = name
+        self.files = files
+        self.numbers = numbers
 
     def __repr__(self):
         return f"Scene(kind={self.kind!r}, rel_path={self.rel_path!r})"
 
-_dir_has_images = cineio.dir_has_images
-
-def _dir_has_videos(path):
-    try:
-        return any(f.lower().endswith(VIDEO_EXTS) for f in os.listdir(path))
-    except (FileNotFoundError, NotADirectoryError, PermissionError):
-        return False
-
 def discover_scenes(input_path):
-    if os.path.isfile(input_path):
-        if input_path.lower().endswith(VIDEO_EXTS):
-            base = os.path.splitext(os.path.basename(input_path))[0]
-            return [Scene("video_file", os.path.abspath(input_path), base,
-                          base)]
-        sys.exit(f"[{APP_TAG}] ERROR: {input_path} is not a video file "
-                 f"(expected: {', '.join(VIDEO_EXTS)})")
-
-    if not os.path.isdir(input_path):
+    if not os.path.exists(input_path):
         sys.exit(f"[{APP_TAG}] ERROR: {input_path} does not exist.")
+    if os.path.isfile(input_path) and not cm.is_video(input_path) \
+            and not cm.image_family(input_path):
+        sys.exit(f"[{APP_TAG}] ERROR: {input_path} is neither a video file "
+                 f"({', '.join(VIDEO_EXTS)}) nor a frame "
+                 f"({', '.join(IMAGE_EXTS)}).")
 
-    if _dir_has_images(input_path):
-        name = os.path.basename(os.path.normpath(input_path))
-        return [Scene("image_dir", input_path, name, name)]
-
-    scenes = []
-
-    for f in sorted(os.listdir(input_path), key=_numeric_sort_key):
-        if f.lower().endswith(VIDEO_EXTS):
-            full = os.path.join(input_path, f)
-            base = os.path.splitext(f)[0]
-            scenes.append(Scene("video_file", full, base, base))
-
-    for entry in sorted(os.listdir(input_path), key=_numeric_sort_key):
-        full = os.path.join(input_path, entry)
-        if not os.path.isdir(full):
-            continue
-        if _dir_has_images(full):
-            scenes.append(Scene("image_dir", full, entry, entry))
-        elif _dir_has_videos(full):
-            for f in sorted(os.listdir(full), key=_numeric_sort_key):
-                if f.lower().endswith(VIDEO_EXTS):
-                    base = os.path.splitext(f)[0]
-                    scenes.append(Scene("video_file", os.path.join(full, f),
-                                        os.path.join(entry, base),
-                                        os.path.join(entry, base)))
-
-    if not scenes:
+    lay = cm.scan(input_path)
+    if lay.mode == "empty":
         sys.exit(f"[{APP_TAG}] ERROR: in {input_path} neither image files "
                  f"({', '.join(IMAGE_EXTS)}) nor video files found.")
+    if lay.mode == "loose":
+        sys.exit(f"[{APP_TAG}] ERROR: {lay.path} is not a valid project: "
+                 f"{len(lay.loose)} frame(s) lie in the folder itself, next to "
+                 f"{len(lay.containers)} scene(s) below it.\n"
+                 f"  Move these frames into a folder of their own, or give a "
+                 f"single scene folder as input.")
 
-    scenes.sort(key=lambda sc: _numeric_sort_key(sc.name))
-    return scenes
+    issues = cm.check(lay)
+    fatal = [i.message for i in issues if i.kind in ("no_number", "duplicate")]
+    if fatal:
+        sys.exit(f"[{APP_TAG}] ERROR:\n  " + "\n  ".join(fatal) +
+                 "\n  cineFlow needs a unique frame number at the end of every "
+                 "file name (e.g. frame_00012345.tif) -- gaps are fine.")
+    notes = [i.message for i in issues if i.kind in ("overlap", "order")]
 
-_numeric_sort_key = cineio.numeric_sort_key
-
-def list_images(scene_dir):
-    return cineio.list_images(scene_dir)[0]
-
-def source_frame_offset(first_file):
-    m = re.search(r"(\d+)\.[^.]+$", os.path.basename(first_file))
-    return int(m.group(1)) if m else 0
+    flat = lay.mode == "flat"
+    scenes = []
+    for c in lay.containers:
+        if c.kind == "video":
+            scenes.append(Scene("video_file", os.path.abspath(c.path),
+                                "" if flat else c.name, c.name))
+            continue
+        scenes.append(Scene("image_dir", os.path.abspath(c.path),
+                            "" if flat else c.name, c.name,
+                            c.files, c.numbers))
+        if c.ignored:
+            notes.append(f"{c.name}: {c.ignored} image(s) of another format "
+                         f"ignored (using the {len(c)} {c.family} frames)")
+    return scenes, notes
 
 def _read_sample_shape(f_path):
     try:
@@ -201,15 +226,38 @@ def _read_sample_shape(f_path):
     except Exception:
         return None
 
-def resolve_output_root(input_path, out_cli, config):
-    if out_cli:
-        return out_cli
-    cfg_out = config["output_dir"]
-    if cfg_out:
-        return cfg_out
+def resolve_output(input_path, out_cli, config, tag=None):
+    base = out_cli or config["output_dir"]
+    if base and not tag:
+        return os.path.abspath(base), False
+    if not base:
+        in_p = os.path.abspath(input_path)
+        par = os.path.dirname(in_p) if os.path.isfile(in_p) else in_p
+        base = os.path.join(os.path.dirname(par), "results")
+    return run_dir_path(os.path.abspath(base), tag), True
+
+def check_output(out_dir, input_path, new):
     in_p = os.path.abspath(input_path)
-    base = os.path.dirname(in_p) if os.path.isfile(input_path) else in_p
-    return os.path.join(os.path.dirname(base), "results")
+    is_file = os.path.isfile(in_p)
+    o = os.path.normcase(os.path.abspath(out_dir))
+    i = os.path.normcase(os.path.dirname(in_p) if is_file else in_p)
+    inside = (not is_file) and o.startswith(i.rstrip(os.sep) + os.sep)
+    if o == i or inside:
+        sys.exit(f"[{APP_TAG}] ERROR: the output {out_dir} is the input "
+                 f"folder or lies inside it -- choose another output folder.")
+    if os.path.exists(out_dir) and not os.path.isdir(out_dir):
+        sys.exit(f"[{APP_TAG}] ERROR: the output {out_dir} is a file.")
+    if not new and os.path.isdir(out_dir):
+        try:
+            inhalt = sorted(os.listdir(out_dir))
+        except OSError as e:
+            sys.exit(f"[{APP_TAG}] ERROR: cannot read the output {out_dir}: {e}")
+        if inhalt:
+            sys.exit(f"[{APP_TAG}] ERROR: the output {out_dir} is not empty "
+                     f"({len(inhalt)} entries, e.g. {inhalt[0]}).\n"
+                     f"  cineFlow writes only into an empty or new folder. "
+                     f"Clear it, choose another one, or add --tag for a new "
+                     f"timestamped folder inside it.")
 
 def _estimate_frame_count(st):
     nb = st.get("nb_frames")
@@ -233,7 +281,7 @@ def estimate_output_bytes(scenes, config, output_format=None,
         fmt = output_format or ("tiff" if sc.kind == "image_dir" else "video")
 
         if sc.kind == "image_dir":
-            files = list_images(sc.input_path)
+            files = sc.files or []
             if not files:
                 zeilen.append(f"  {sc.name}: no readable images -- skipped")
                 continue
@@ -272,10 +320,13 @@ def estimate_output_bytes(scenes, config, output_format=None,
     return total, exakt, zeilen
 
 def check_disk_space(scenes, config, output_root, output_format=None,
-                     reserve_frac=0.05, assume_yes=False,
+                     reserve_frac=0.05,
                      video_codec=None):
+    probe = output_root
+    while probe and not os.path.isdir(probe) and os.path.dirname(probe) != probe:
+        probe = os.path.dirname(probe)
     try:
-        frei = shutil.disk_usage(output_root).free
+        frei = shutil.disk_usage(probe).free
     except OSError as e:
         print(f"  [space] WARNING: cannot determine free space ({e!r}) "
               f"-- check skipped.")
@@ -299,16 +350,9 @@ def check_disk_space(scenes, config, output_root, output_format=None,
     if not exakt:
         print("  Compressed output is estimated from measured bytes per "
               "pixel -- the real size depends on the material.")
-    if assume_yes:
-        print("  --yes given: the run starts anyway.")
-        return True
-    try:
-        answer = input("  Start anyway? [y/N] ").strip().lower()
-    except EOFError:
-        answer = ""
-    return answer in ("y", "yes")
+    return False
 
-def make_run_dir(output_root, tag=None):
+def run_dir_path(output_root, tag=None):
     stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M")
     name = f"{stamp}_{safe_name(tag)}" if tag else stamp
     path = os.path.join(output_root, name)
@@ -318,7 +362,6 @@ def make_run_dir(output_root, tag=None):
             if not os.path.exists(alt):
                 path = alt
                 break
-    os.makedirs(path, exist_ok=True)
     return path
 
 def scene_output_dir(run_dir, scene):
@@ -662,10 +705,10 @@ class AsyncVideoWriter:
 
 class AsyncWriter:
     def __init__(self, output_path, bit_depth=16, queue_size=150, write_timeout=0.2,
-                 tiff_compression="none", flush_interval=0, num_workers=4, prefix=None,
-                 frame_offset=0):
+                 tiff_compression="none", flush_interval=0, num_workers=4,
+                 frame_numbers=None):
         self.output_path = output_path
-        self.frame_offset = int(frame_offset)
+        self.frame_numbers = list(frame_numbers) if frame_numbers else None
         self.bit_depth = 16 if bit_depth not in (8, 16) else bit_depth
         self.queue = Queue(maxsize=queue_size)
         self.write_timeout = write_timeout
@@ -677,12 +720,11 @@ class AsyncWriter:
         self._thread = None
         self._frames_since_flush = 0
         self._flush_lock = None
-        self.prefix = safe_name(prefix) if prefix else "frame"
         os.makedirs(output_path, exist_ok=True)
 
     def _write_one(self, idx, frame):
-        path = os.path.join(self.output_path,
-                            f"{self.prefix}_{idx + self.frame_offset:06d}.tiff")
+        num = self.frame_numbers[idx] if self.frame_numbers else idx
+        path = os.path.join(self.output_path, cm.frame_name(num))
         if self.bit_depth == 16:
             out = np.clip(frame * 65535.0, 0, 65535).astype(np.uint16)
         else:
@@ -1235,7 +1277,8 @@ def run_copy(scene, config, run_dir, force_format=None,
     writer.stop()
     total, _steady, _wall = prog.finish()
     print(f"  [copy] done: {n} frames in {total:.1f}s")
-    _write_resolved(out_dir, config, scene, frames=n)
+    _write_resolved(out_dir, config, scene, runner={"path": "copy"},
+                    frames=n, fps=n / total if total else None, seconds=total)
     return {"out": out_dir, "frames": n, "fps": n / total if total else None,
             "seconds": total}
 
@@ -1258,7 +1301,7 @@ def open_scene_io(scene, config, run_dir, force_format=None,
                         color_prim=reader.color_prim,
                         color_range=reader.color_range)
     else:
-        files = list_images(scene.input_path)
+        files = scene.files
         if not files:
             return None, None, None
         sample = _read_sample_shape(files[0])
@@ -1277,7 +1320,8 @@ def open_scene_io(scene, config, run_dir, force_format=None,
 
     if fmt == "video":
         spec = VIDEO_CODECS[video_codec]
-        out = scene_output_dir(run_dir, scene) + spec["ext"]
+        out = (scene_output_dir(run_dir, scene) if scene.rel_path
+               else os.path.join(run_dir, safe_name(scene.name))) + spec["ext"]
         writer = AsyncVideoWriter(out, video_codec, w, h,
                                   fps=src_meta["fps"],
                                   color_space=src_meta["color_space"],
@@ -1287,15 +1331,15 @@ def open_scene_io(scene, config, run_dir, force_format=None,
                                   queue_size=config["writer_queue_size"])
     else:
         out = scene_output_dir(run_dir, scene)
-        frame_offset = source_frame_offset(files[0]) if files else 0
-        writer = AsyncWriter(out, prefix=scene.name,
+        frame_numbers = scene.numbers if files else None
+        writer = AsyncWriter(out,
                              bit_depth=config["output_bit_depth"],
                              queue_size=config["writer_queue_size"],
                              write_timeout=config["writer_timeout"],
                              tiff_compression=config["tiff_compression"],
                              flush_interval=config["writer_flush_interval"],
                              num_workers=config["writer_workers"],
-                             frame_offset=frame_offset)
+                             frame_numbers=frame_numbers)
 
     return reader, writer, {"n": n, "height": h, "width": w, "out": out,
                             "fmt": fmt, "codec": video_codec}
@@ -1541,8 +1585,11 @@ def _print_summary(rows, elapsed, skipped=()):
     for r in rows:
         fps = f"{r['fps']:.2f}" if r.get("fps") else "  -  "
         n   = str(r.get("frames", "-"))
-        lvl = f"{r.get('scale', 0):.2f}"
-        rad = f"+-{r.get('radius','-')}"
+        if r["mode"] == "copy":
+            lvl = rad = "-"
+        else:
+            lvl = f"{r.get('scale', 0):.2f}"
+            rad = f"+-{r.get('radius','-')}"
         out = os.path.basename(r.get("out") or "-")
         cells = (_fit(r["name"], NW), r["mode"], lvl, rad, n, fps)
         line = "  " + " ".join(f"{c:{al}{w}}" for c, (_, w, al) in zip(cells, COLS))
@@ -1578,16 +1625,20 @@ def parse_cli(argv):
         epilog=codec_table() + "\n" + CONFIG_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("input",
-                    help="Input: a video file, a folder of images "
-                         "(TIFF, JPG or PNG -- output is always TIFF), a folder "
-                         "of video files, or a parent folder holding such "
-                         "scenes (mixed is fine). Sub-folders are scanned "
-                         "ONE level deep.")
+                    help="Input: a video file or a folder of frames (TIFF, "
+                         "JPG or PNG -- output is always TIFF), or a project "
+                         "folder whose scenes (frame folders and video "
+                         "files, mixed is fine) lie ONE level below. Every "
+                         "frame needs a unique number at the end of its file "
+                         "name; gaps are fine.")
     ap.add_argument("output", nargs="?", default=None,
-                    help="Output ROOT folder -- each run writes into a "
-                         "timestamped sub-folder of it. Default: output_dir "
-                         "from the config, else a 'results' folder next to "
-                         "the input.")
+                    help="Output folder. Without --tag the run writes "
+                         "directly into it -- a single scene flat, a project "
+                         "with its scene folders -- and the folder has to be "
+                         "empty or new. With --tag it writes into a new "
+                         "timestamped folder inside it. Default: output_dir "
+                         "from the config, else results/<timestamp> next to "
+                         "the input. Never the input folder or inside it.")
     ap.add_argument("--config", default=None, metavar="FILE",
                     help="Global JSON config -- see 'config precedence' "
                          "below.")
@@ -1611,15 +1662,11 @@ def parse_cli(argv):
                          "Forcing 'video' on image input writes tiff_fps "
                          "(default 18) -- there is no frame rate in an image "
                          "folder to read.")
-    ap.add_argument("--yes", "-y", action="store_true",
-                    help="Skip the one interactive question (not enough disk "
-                         "space) and start anyway. For scripts and batch "
-                         "runs -- without it a prompt that nobody can answer "
-                         "counts as 'no' and the run stops.")
     ap.add_argument("--tag", default=None,
-                    help="Descriptive suffix for the run directory -- the "
-                         "timestamp is prepended automatically. '--tag "
-                         "texref-sweep' gives 2026-07-12_1834_texref-sweep.")
+                    help="Write into a new folder <output>/<timestamp>_<tag> "
+                         "instead of directly into the output folder -- for "
+                         "comparing runs. '--tag texref-sweep' gives "
+                         "2026-07-12_1834_texref-sweep.")
     ap.add_argument("--force-config", default=None, metavar="FILE",
                     help="Use THIS config and IGNORE the scenes' own recipes "
                          "(level 4 below). For A/B tests of several parameter "
@@ -1640,12 +1687,14 @@ def main(argv=None):
     forced = args.force_config is not None
     config = load_global_config(args.force_config if forced else args.config,
                                 input_path=args.input)
-    output_root = resolve_output_root(args.input, args.output, config)
+    scenes, notes = discover_scenes(args.input)
+    run_dir, new = resolve_output(args.input, args.output, config, args.tag)
+    check_output(run_dir, args.input, new)
 
     print("=" * 68)
     print(f"  {APP_TAG}")
     print(f"  input:   {args.input}")
-    print(f"  output:  {output_root}")
+    print(f"  output:  {run_dir}{'  (new)' if new else ''}")
     if FOLDER_CONFIG_FILENAME in config["_config_sources"]:
         print(f"  config:  {FOLDER_CONFIG_FILENAME} (applies to every scene)")
     if forced:
@@ -1655,26 +1704,16 @@ def main(argv=None):
     if args.video_range:
         _FORCED_RANGE[0] = args.video_range
         print(f"  range:   FORCED -- {args.video_range}")
-
-    run_dir = make_run_dir(output_root, args.tag)
-    print(f"  run:     {os.path.basename(run_dir)}/")
     print("=" * 68)
 
-    try:
-        scenes = discover_scenes(args.input)
-    except FileNotFoundError as e:
-        sys.exit(f"[{APP_TAG}] ERROR: {e}")
-
     print(f"[scenes] {len(scenes)} scene(s) found")
+    for t in notes:
+        print(f"  [scenes] NOTE: {t}")
 
-    if not check_disk_space(scenes, config, output_root,
-                            args.output_format, assume_yes=args.yes,
+    if not check_disk_space(scenes, config, run_dir, args.output_format,
                             video_codec=args.video_codec):
-        try:
-            os.rmdir(run_dir)
-        except OSError:
-            pass
         sys.exit(f"[{APP_TAG}] aborted -- not enough disk space.")
+    os.makedirs(run_dir, exist_ok=True)
 
     _loaded = {"model": None, "torch": None, "device": None}
 

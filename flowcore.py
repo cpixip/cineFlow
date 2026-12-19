@@ -26,9 +26,11 @@ from typing import NamedTuple
 import cv2
 import numpy as np
 
-from cineflow_defaults import (DEFAULT_CONFIG, SCENE_PARAMS, EPS_GUARD,
-                               VIDEO_EXTS as _VIDEO_EXTS,
-                               IMAGE_EXTS as _IMAGE_EXTS)
+from cineflow_defaults import DEFAULT_CONFIG, SCENE_PARAMS, EPS_GUARD
+
+VERSION = "3.0"
+import cinemedia
+from cinemedia import VIDEO_EXTS, IMAGE_EXTS as _IMAGE_EXTS
 import cineio
 
 USE_BURT = False
@@ -273,8 +275,6 @@ def resid_mag(flow, hi=10.0):
 def load_image(path):
     return cineio.load_image(path)
 
-VIDEO_EXTS = _VIDEO_EXTS
-
 _VIDEO_CACHE_FRAMES = 240
 _VIDEO_READ_AHEAD = 24
 _VIDEO_SEEK_BACK = 3
@@ -302,12 +302,24 @@ class FolderSource:
 
     def __init__(self, folder):
         self.path = folder
-        self.files, fam = cineio.list_images(folder)
-        if not self.files:
+        lay = cinemedia.scan(folder).as_flat()
+        if lay.mode == "project":
+            raise ValueError(
+                f"{folder} holds no frames of its own -- it is a project "
+                f"folder; open one of its scenes")
+        if lay.mode != "flat" or lay.containers[0].kind != "images":
             raise ValueError(
                 f"no image files in {folder} -- cineFlow reads "
                 f"{'/'.join(_IMAGE_EXTS)} image sequences and "
                 f"{'/'.join(VIDEO_EXTS)} video files")
+        bad = [i.message for i in cinemedia.check(lay)
+               if i.kind in ("no_number", "duplicate")]
+        if bad:
+            raise ValueError(
+                "\n".join(bad) + "\n\ncineFlow needs a unique frame number "
+                "at the end of every file name -- gaps are fine.")
+        c = lay.containers[0]
+        self.files, self.numbers, fam = c.files, c.numbers, c.family
         self.backend = fam
         self.depth = 8 if fam == "JPEG" else 16
         self.height = self.width = None
@@ -345,6 +357,8 @@ class FolderSource:
         self._order.clear()
 
 class VideoSource:
+
+    numbers = None
 
     kind = "video"
     depth = 16
@@ -476,6 +490,8 @@ class VideoSource:
             pass
 
 class VideoSourceCV:
+
+    numbers = None
 
     kind = "video"
     depth = 8
@@ -1051,11 +1067,16 @@ def process_frame(idx, files, cfg, backend, active_view=None):
     data = {}
     n = len(files)
 
+    copy = str(cfg.get("mode", "best")) == "copy"
     if hasattr(files, "want"):
-        files.want(2 * int(cfg["context"]) + 2)
+        files.want(1 if copy else 2 * int(cfg["context"]) + 2)
 
     f0 = files[idx]
     data["input"] = f0
+
+    if copy:
+        data["output_copy"] = f0
+        return data
 
     if active_view == "input":
         return data

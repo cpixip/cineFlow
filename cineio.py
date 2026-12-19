@@ -16,14 +16,13 @@
 
 import json
 import os
-import re
 import subprocess
 import threading
 
 import numpy as np
 
-from cineflow_defaults import VERSION as __version__
-from cineflow_defaults import TIFF_EXTS, IMAGE_EXTS
+VERSION = "3.0"
+import cinemedia
 
 _ffmpeg_tools = {}
 
@@ -69,18 +68,6 @@ def scene_config_path(input_path, is_dir=None):
     base = os.path.splitext(input_path)[0]
     return f"{base}_cineflow.json"
 
-def imread_unicode(path, flags=None):
-    import cv2
-    if flags is None:
-        flags = cv2.IMREAD_UNCHANGED
-    try:
-        buf = np.fromfile(path, dtype=np.uint8)
-    except OSError:
-        return None
-    if buf.size == 0:
-        return None
-    return cv2.imdecode(buf, flags)
-
 def imwrite_unicode(path, img, params=None):
     import cv2
     ext = os.path.splitext(path)[1] or ".png"
@@ -94,59 +81,12 @@ def imwrite_unicode(path, img, params=None):
         return False
     return True
 
-def numeric_sort_key(path):
-    return [int(s) if s.isdigit() else s for s in re.split(r"(\d+)", path)]
-
 def safe_name(name):
     out = []
     for ch in str(name):
         out.append(ch if (ch.isalnum() or ch in "-_") else "_")
     cleaned = "".join(out).strip("_")
     return cleaned or "scene"
-
-_IMAGE_FAMILY = {".tif": "TIFF", ".tiff": "TIFF",
-                 ".jpg": "JPEG", ".jpeg": "JPEG", ".png": "PNG"}
-_FAMILY_RANK = ("TIFF", "PNG", "JPEG")
-
-if set(_IMAGE_FAMILY) != set(IMAGE_EXTS):
-    raise KeyError(f"IMAGE_EXTS and _IMAGE_FAMILY do not agree: "
-                   f"{sorted(set(IMAGE_EXTS) ^ set(_IMAGE_FAMILY))}")
-
-_IGNORED_WARNED = set()
-
-def _image_family(name):
-    return _IMAGE_FAMILY.get(os.path.splitext(name)[1].lower())
-
-def dir_has_images(path):
-    try:
-        return any(_image_family(f) for f in os.listdir(path))
-    except (FileNotFoundError, NotADirectoryError, PermissionError):
-        return False
-
-def list_images(folder):
-    try:
-        names = os.listdir(folder)
-    except OSError:
-        return [], None
-    groups = {}
-    for f in names:
-        fam = _image_family(f)
-        if fam:
-            groups.setdefault(fam, []).append(f)
-    if not groups:
-        return [], None
-    fam = max(groups, key=lambda k: (len(groups[k]), -_FAMILY_RANK.index(k)))
-    if len(groups) > 1:
-        key = os.path.abspath(folder)
-        if key not in _IGNORED_WARNED:
-            _IGNORED_WARNED.add(key)
-            rest = ", ".join(f"{len(v)} {k}" for k, v in groups.items()
-                             if k != fam)
-            print(f"  [reader] NOTE: mixed image formats in "
-                  f"{os.path.basename(os.path.normpath(folder))} -- using "
-                  f"{len(groups[fam])} {fam}, ignoring {rest}")
-    files = [os.path.join(folder, f) for f in groups[fam]]
-    return sorted(files, key=numeric_sort_key), fam
 
 def ffprobe(path, timeout=60):
     p = subprocess.run(
@@ -259,78 +199,12 @@ class StderrDrain:
             raw = b"".join(self._chunks)
         return raw[-limit:].decode(errors="replace")
 
-_FALLBACK_WARNED = set()
-
 def load_image(path, want_float=True):
-    import errno
-
-    path = str(path)
-    if not path.lower().endswith(TIFF_EXTS):
-        return _finish(_imread_direct(path), want_float)
-
-    img = None
-    try:
-        import tifffile
-        img = tifffile.imread(path)
-    except OSError as e:
-        if getattr(e, "errno", None) in (errno.EIO, errno.ENODEV, errno.ENXIO,
-                                         getattr(errno, "EREMOTEIO", -1)):
-            raise RuntimeError(
-                f"cannot read {path}: {e} -- input storage gone? "
-                f"(no fallback attempted: reading on a dead device risks "
-                f"an uncatchable bus error)")
-        img = _imread_cv2(path, e)
-    except Exception as e:
-        img = _imread_cv2(path, e)
-    return _finish(img, want_float)
-
-def _finish(img, want_float):
-    if img.ndim == 2:
-        img = np.stack([img, img, img], axis=-1)
-    elif img.shape[2] > 3:
-        img = np.ascontiguousarray(img[:, :, :3])
+    img = cinemedia.read_frame(path)
     if not want_float:
         return img
     div = 65535.0 if img.dtype == np.uint16 else 255.0
     return img.astype(np.float32) / div
-
-def _imread_direct(path):
-    import cv2
-    import errno
-    try:
-        buf = np.fromfile(path, dtype=np.uint8)
-    except OSError as e:
-        if getattr(e, "errno", None) in (errno.EIO, errno.ENODEV, errno.ENXIO,
-                                         getattr(errno, "EREMOTEIO", -1)):
-            raise RuntimeError(f"cannot read {path}: {e} -- input storage "
-                               f"gone?")
-        raise RuntimeError(f"cannot read {path}: {e}")
-    img = cv2.imdecode(buf, cv2.IMREAD_UNCHANGED) if buf.size else None
-    if img is None:
-        raise RuntimeError(f"cannot decode {path} -- damaged file?")
-    return _bgr_to_rgb(img)
-
-def _bgr_to_rgb(img):
-    if img.ndim != 3:
-        return img
-    if img.shape[2] == 3:
-        return img[:, :, ::-1].copy()
-    return np.concatenate([img[:, :, 2::-1], img[:, :, 3:]], axis=2)
-
-def _imread_cv2(path, why):
-    import cv2
-    reason = f"{type(why).__name__}: {why}"
-    if reason not in _FALLBACK_WARNED:
-        _FALLBACK_WARNED.add(reason)
-        print(f"  [reader] WARNING: tifffile fails ({why}) -- "
-              f"falling back to cv2")
-        print(f"  [reader]          first seen on {path}; further files with "
-              f"the same cause are read the same way, silently")
-    img = imread_unicode(path, cv2.IMREAD_UNCHANGED)
-    if img is None:
-        raise RuntimeError(f"cannot read {path} with tifffile or cv2 "
-                           f"-- damaged file?")
-    return _bgr_to_rgb(img)
 
 RECORD_NAME = "cineflow_run.json"
 
@@ -338,6 +212,8 @@ def scene_recipe(cfg):
     from cineflow_defaults import SCENE_PARAMS
     mode = str(cfg.get("mode", "best"))
     out = {"mode": mode}
+    if mode == "copy":
+        return out
     for k in SCENE_PARAMS:
         if k != "mode" and k in cfg:
             out[k] = cfg[k]
@@ -352,6 +228,8 @@ def scene_recipe(cfg):
     return out
 
 def recipe_summary(params, runner=None):
+    if str(params.get("mode")) == "copy":
+        return "copy"
     flow = (runner or {}).get("flow") or params.get("flow_backend", "?")
     bits = [str(params.get("mode", "?")), str(flow),
             f"downscale {params.get('downscale', '?')}",

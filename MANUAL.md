@@ -65,7 +65,7 @@
 - [8. The settings in detail](#8-the-settings-in-detail)
   - [8.1 Engine](#81-engine)
     - [8.1.A `flow` — RAFT / DIS](#81a-flow--raft--dis)
-    - [8.1.B `mode` — best / dustA / dustB](#81b-mode--best--dusta--dustb)
+    - [8.1.B `mode` — best / dustA / dustB / copy](#81b-mode--best--dusta--dustb--copy)
     - [8.1.C `downscale`](#81c-downscale)
     - [8.1.D `context`](#81d-context)
   - [8.2 Trust](#82-trust)
@@ -81,10 +81,11 @@
   - [8.5 Autoplay and Record](#85-autoplay-and-record)
     - [8.5.A Step, play / pause](#85a-step-play--pause)
     - [8.5.B REC — mp4 / tif](#85b-rec--mp4--tif)
-- [9. Export from your NLE](#9-export-from-your-nle)
-  - [9.1 Image sequences — the full-quality route](#91-image-sequences--the-full-quality-route)
-  - [9.2 Video clips — the quick route](#92-video-clips--the-quick-route)
-  - [9.3 Coming back](#93-coming-back)
+- [9. Exchanging material with DaVinci Resolve](#9-exchanging-material-with-davinci-resolve)
+  - [9.1 Export](#91-export)
+  - [9.2 Grouping scenes by film stock](#92-grouping-scenes-by-film-stock)
+  - [9.3 Video clips — the quick route](#93-video-clips--the-quick-route)
+  - [9.4 Coming back](#94-coming-back)
 - [10. Dust and scratches](#10-dust-and-scratches)
 - [Appendix — Keyboard reference](#appendix--keyboard-reference)
   - [A.1 Navigation](#a1-navigation)
@@ -266,67 +267,84 @@ useless once the settings are found.
 
 That is where the second program comes in. **cineFlow** has no window
 and no sliders: it takes a folder of scenes and works through them
-unattended, applying whichever recipe covers each one. Unattended
-with one exception — if the output disk looks too small it asks
-before writing a single frame, and 2.3.B says what to do about that
-in a script.
+unattended, applying whichever recipe covers each one. It asks no
+questions: anything that would spoil a run — an output folder that is
+not empty, too little space on the disk — stops it before the first
+frame, with a message saying why.
 
 ### 2.3.A What goes in, what comes out
 
 A call to cineFlow typically looks like this:
 ```
-python cineFlow.py /path/to/scenes /path/to/output
+python cineFlow.py /path/to/02_align /path/to/03_flow
 ```
 
-That is the whole command. cineFlow is pointed at a folder, not at a
-single scene, and everything it finds inside becomes one scene: a sub-folder full of TIFFs, a sub-folder full of video files, or a video file lying in the folder itself:
+That is the whole command. cineFlow is pointed either at a single
+scene — a folder of frames, or a video file — or at a project folder
+whose scenes lie one level below it: sub-folders full of TIFFs, and
+video files lying in the folder itself.
 
 ```
-scans/
-├── Szene_1/              ← a folder of TIFFs: one scene
-│   ├── Frame_00000001.tif
-│   ├── Frame_00000002.tif
+02_align/
+├── scene_1/              ← a folder of TIFFs: one scene
+│   ├── frame_00000000.tif
+│   ├── frame_00000001.tif
 │   └── ...
-├── Szene_2/              ← another folder of TIFFs: a new scene
+├── scene_2/              ← another folder of TIFFs: a new scene
 │   └── ...
-├── Rolle_3/              ← a folder of videos: one scene per file
-│   ├── clip_001.mp4
-│   └── clip_002.mp4
 └── USA_1981.mp4          ← a video file: one scene
 ```
 
-The output folder works differently. cineFlow does not write into it
-directly; it creates a sub-folder named after the moment the run
-started, and everything from that run goes in there. Start a second
-run and you get a second folder — nothing is ever overwritten.
+Every frame needs a number at the end of its file name, and no number
+may occur twice within a scene; gaps are fine. Deeper levels are not
+searched, and the folders the cineTools create themselves (`_LUT`,
+`_clips`, `_snapshots`, …) are never taken as scenes. A folder that
+holds frames *and* scene folders is not a valid project — cineFlow
+stops and says so.
+
+The output goes directly into the folder you name, and that folder has
+to be empty or not exist yet. cineFlow never writes over anything and
+never deletes anything. A project comes back with its scene folders:
 
 ```
-out/
-└── 2026-08-09_1835/
-    ├── Szene_1/
-    │   ├── Szene_1_000001.tiff
-    │   └── ...
-    ├── Szene_2/
-    │   └── ...
-    ├── Rolle_3/
-    │   ├── clip_001.mkv
-    │   └── clip_002.mkv
-    └── USA_1981.mkv
+03_flow/
+├── scene_1/
+│   ├── frame_00000000.tif
+│   ├── ...
+│   └── cineflow_run.json
+├── scene_2/
+│   └── ...
+└── USA_1981.mkv
 ```
+
+A single scene goes straight into the output folder, without a scene
+folder around it.
+
+To compare several runs on the same material, add `--tag`:
+
+```
+python cineFlow.py /path/to/02_align /path/to/tests --tag strong-enhance
+```
+
+Each such run gets a new folder inside `tests`, named after the moment
+it started: `2026-12-19_1035_strong-enhance`. Without any output folder
+at all, cineFlow writes to `results/<timestamp>` next to the input.
 
 Each scene comes back in the shape it went in: a folder of TIFFs stays
-a folder of TIFFs, a video file stays a video file. The frame numbers
-continue the numbering of the source, so a scene that started at frame
-72 still starts at frame 72. Video output is written as FFV1 in an
-`.mkv` — lossless, and read by DaVinci from version 19 on. Older
-versions need `--video-codec prores4444` as command-line argument (2.3.D).
+a folder of TIFFs, a video file stays a video file. Every frame keeps
+the number of its source file — `frame_00000072.tif` comes back as
+`frame_00000072.tif` — so the result can go back where it came from.
+A video file carries no frame numbers; frames taken from it are
+numbered from 0. Video output is written as FFV1 in an `.mkv` —
+lossless, and read by DaVinci from version 19 on. Older versions need
+`--video-codec prores4444` as command-line argument (2.3.D).
 
 ### 2.3.B What a run looks like
 
 Once cineFlow has been started, it will become quite chatty on the command line. It will
 
 1) scan the input directory, identify the scenes in it, and estimate how much output they will produce
-2) ask whether to continue if the space on the output device looks tight — in a script nobody can answer that, and an unanswered question counts as no, so pass `--yes` as command-line flag there
+2) check that the output folder is empty and that the space on the output disk will do — if not, it stops there, before a single frame is written
 3) work through the scenes one by one, reporting for each what it is doing, the frames per second it achieves and the time remaining — including which recipe it used, or nothing at all when the scene brought its own; where recipes come from is described in the next section
 4) finish with a short summary table of what was done.
 
@@ -368,16 +386,16 @@ name to `cineflow_folder.json`, and save there.
 ```
 scans/
 ├── cineflow_folder.json     ← the general treatment
-├── Szene_1/
-├── Szene_2/
-├── Szene_3/
+├── scene_1/
+├── scene_2/
+├── scene_3/
 │   └── cineflow.json        ← this one needed different settings
-├── Szene_4/
+├── scene_4/
 └── ...
 ```
 
 Now every scene is processed with the general recipe contained in
-`cineflow_folder.json`, except Szene_3, which brings its own —  saved there with a plain left-click on **Save recipe**,
+`cineflow_folder.json`, except scene_3, which brings its own —  saved there with a plain left-click on **Save recipe**,
 as in 2.2.D. Twenty scenes, two files, one batch run.
 
 One thing to know about this: flowQt writes always a complete recipe, every parameter that matters for the current mode, not just the ones you
@@ -948,6 +966,7 @@ alone:
 python cineFlow.py /path/to/scenes /path/to/output
 ```
 
+The output folder has to be empty or not exist yet (2.3.A).
 
 ## 5.10 How to be wrong
 
@@ -1341,12 +1360,18 @@ approach — with mixed results, and they have been taken out of the
 current version rather than left in as options nobody should pick. If
 one of them earns its way back, it will come with a reason.
 
-### 8.1.B `mode` — best / dustA / dustB
+### 8.1.B `mode` — best / dustA / dustB / copy
 
 Defaults to `best`, which is the degraining mode. `dustA` and `dustB`
 additionally go after dust and small damage; they are useful, but have
 had far less attention than the degraining, so expect to do more of
 the work by hand there. Chapter 10 covers them.
+
+`copy` passes the frame through unchanged — no flow, no fusion, no
+sharpening. It is meant for titles and other material that needs no
+treatment, so that it can run through the batch with the rest. All
+other controls are greyed out, and the recipe holds nothing but
+`"mode": "copy"`.
 
 In the two dust modes the `photo` sliders lose their effect and are
 greyed out. `Trust`, `Sharp gate` and `Output` carry the mode in
@@ -1567,8 +1592,9 @@ stopping it. However note: your modifications will be recorded.
 Arms the recorder (key `u`) — nothing is written yet. Start a run and
 every frame it computes goes to disk, into a `_clips` folder next to
 your material: `<scene>/_clips/clip_NNN.mp4` for video, or a folder
-`<scene>/_clips/clip_NNN/` of single TIFF frames, numbered in the
-layout cineFlow itself uses.
+`<scene>/_clips/clip_NNN/` of single TIFF frames. These are named like
+the output of cineFlow, `frame_00000072.tif`, with the number of the
+frame they were computed from.
 
 What lands there is what is on screen. Change the view during a run,
 switch the split on, drag the divider, move a slider — all of it goes
@@ -1583,64 +1609,92 @@ batch writes FFV1 instead (2.3.D).
 
 ---
 
-# 9. Export from your NLE
+# 9. Exchanging material with DaVinci Resolve
 
-*At this point in time this chapter is only applicable to DaVinci
-Resolve. Other editing programs will have equivalent settings, but
-none of them have been tested.*
+*This chapter is written for DaVinci Resolve. Other editing programs
+have equivalent settings, but none of them have been tested.*
 
 Chapter 2.4 said the full route uses image sequences rather than video
-files. Getting them out of the NLE in a form cineFlow can use is
-mostly a matter of four settings, and one of them is easy to get
-wrong.
+files. The round trip below has been tested end to end: export from
+DaVinci, through cineColor, cineAlign and cineFlow, and back into
+DaVinci with every scene in its place.
 
-## 9.1 Image sequences — the full-quality route
+## 9.1 Export
 
-In the Deliver page, set:
+On the Deliver page, choose **Custom Export**, set **Render** to
+**Individual clips**, and on the **Video** tab:
 
 | setting | value |
 |---|---|
-| Export | **Individual clips** |
-| Filename | **Custom name**, `Frame_` |
-| File subfolder | `Szene_` + the *Timeline Index* variable |
-| Place clips in separate folders | **off** |
-| Each clip starts at frame 1 | **off** |
-| Format | TIFF, 16 bit, **no compression** (see 2.4) |
+| File name | `Frame_` |
+| Format | TIFF |
+| Codec | RGB 16 bits |
+| Compression | None |
+| Data Levels | Full |
 
-*Timeline Index* is an internal DaVinci variable, not text you type.
-Type `%` in the field and DaVinci offers a list of variables that
-narrows with every further letter:
+Then switch to the **File** tab:
 
-![Picking a DaVinci variable](images/17-davinciVariableList.png)
+1. In **File subfolder**, type `scene_`.
+2. Type `%tim` right after it. A list of DaVinci variables appears.
+3. Pick **Timeline Index** from the list.
 
-Pick the one you want and it turns into a rounded chip inside the
-field, next to whatever you typed yourself:
+![Picking the variable](images/17-davinciVariableList.png)
 
-![The variable as a chip](images/18-davinciVariableChip.png)
+The variable turns into a rounded chip next to the text you typed. The
+File tab should then look like this:
 
-So the subfolder field holds the literal text `Szene_` followed by the
-*Timeline Index* chip — there are no square brackets anywhere, they
-are only used in this manual to name the variable.
+![The File tab, ready to render](images/18-davinciVariableChip.png)
 
-The result is one folder per scene, and inside it files named like
+All other settings as in the picture. Two of them carry the whole round
+trip: **Add source frame count to filename** on, with **8** digits, and
+**Each clip starts at frame** off. Together they put the frame's
+position in the whole timeline into every file name, and that number
+stays with the frame through all the cineTools.
+
+The result is one folder per scene:
 
 ```
-Szene_2/Frame_00000072.tif
+00_rec709/
+├── scene_1/
+│   ├── Frame_00000000.tif
+│   └── ...
+├── scene_2/
+│   ├── Frame_00000072.tif
+│   └── ...
+└── ...
 ```
 
-> **The one setting that matters.** The checkbox at
-> `Each clip starts at frame 1` must be **off**. With it on, every
-> scene restarts its numbering at 1 and the connection to the source
-> timeline is lost — the files still look fine, and you will not
-> notice until you try to put the result back. With it off, the number
-> in the filename is the frame's position in the whole timeline, and it
-> stays true through the entire round trip.
+*Timeline Index* does not pad with zeros, so `scene_2` sits next to
+`scene_10`. The cineTools sort scene folders by number and read them in
+the right order.
 
-*Timeline Index* does not pad with zeros, so you will get `Szene_2`
-next to `Szene_10`. That is expected; cineFlow sorts scene folders
-naturally and reads them in the right order.
+## 9.2 Grouping scenes by film stock
 
-## 9.2 Video clips — the quick route
+A reel often mixes stocks, and each stock wants its own recipe. The
+scene folders from 9.1 can be regrouped by hand for that: move all
+scenes shot on one stock into a common folder, leave the file names as
+they are, and tune that folder in flowQt like a single scene.
+
+```
+scans/
+├── K40/
+│   ├── cineflow.json
+│   ├── Frame_00000003.tif      ← from scene_1
+│   ├── ...
+│   ├── Frame_00001162.tif      ← from scene_7
+│   └── ...
+└── Agfa/
+    ├── cineflow.json
+    └── ...
+```
+
+The numbering in such a folder has gaps wherever a scene from another
+folder sat in the film. That is fine for all cineTools: cineFlow writes
+every frame under the number of its source file, gaps included, so the
+round trip works as with one folder per scene. As with any block of
+several scenes, the batch handles the cuts between them by itself (5.2).
+
+## 9.3 Video clips — the quick route
 
 Chapter 2 works with video clips because that is the shortest way to
 a first result. It is not the way to the best one: the codec throws
@@ -1660,21 +1714,35 @@ letting it guess:
 `pc` is full, `tv` is limited; the switch overrides both the
 measurement and an existing tag.
 
-## 9.3 Coming back
+## 9.4 Coming back
 
-cineFlow writes another TIFF sequence, uncompressed, and keeps the
-filenames. Because the numbers are global timeline positions rather
-than per-scene counts, re-importing is unremarkable: every frame lands
-where it came from.
+![The output folder in DaVinci's media storage](images/20-davinciMediaStorage.png)
 
-Import the whole output folder into DaVinci — the one named after the
-run, with all the scenes inside it. Each scene folder is recognised as
-one clip, and the media pool will usually have them in the right order
-already.
+On the Media page:
 
-To be sure of it, go to the Cut page, sort the clips alphabetically,
-select them all (`Ctrl+A`) and drag them onto the timeline. They land
-in the order they were shot, with all the cuts where they were.
+1. Find the output folder of cineFlow, for example `03_flow`, in
+   DaVinci's media storage browser.
+2. Drag the folder down into the media pool.
+3. After a while every run of frames in it appears as a clip of its
+   own.
+
+Every unbroken run of frame numbers becomes one clip, named after its
+first and last frame, `frame_[00000072-00000200].tif`. A scene folder
+from 9.1 gives one clip, a folder grouped by stock (9.2) one per scene
+it holds.
+
+On the Cut page:
+
+1. Sort the clips by name.
+2. Select all `frame_` clips.
+3. Right-click and choose **Create New Timeline Using Selected
+   Clips…**.
+
+![The clips sorted by name, and the new timeline](images/21-davinciTimeline.png)
+
+The clips land on the new timeline in the order they were shot, with
+every cut where it was. Sorting by name is enough, because the names
+start with the frame number padded to eight digits.
 
 ---
 
