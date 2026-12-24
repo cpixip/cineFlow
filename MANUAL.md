@@ -36,6 +36,7 @@
   - [4.3 Zoom and pan](#43-zoom-and-pan)
   - [4.4 Flipping](#44-flipping)
   - [4.5 Split-View Mode](#45-split-view-mode)
+  - [4.6 Test strips](#46-test-strips)
 - [5. Best Practices](#5-best-practices)
   - [5.1 Be reasonable about resolution](#51-be-reasonable-about-resolution)
   - [5.2 Don't process a full reel](#52-dont-process-a-full-reel)
@@ -218,6 +219,12 @@ of the range.
 Find the slider position where it looks right to you. For reference,
 use Up and Down to switch between original (`Input`) and result (`Output`).
 
+Quicker than dragging: press `a`. The test strips (4.6) show five
+values of `amount` side by side — here with the scan in the middle
+(`o` held), from still soft on the left to the halos on the right:
+
+![amount from 3.25 to 11.25 around the original](images/24-stripsHalos.png)
+
 There is no correct value here, and the program will not find one for
 you. Somebody who cannot stand halos will settle lower and accept a
 softer overall image; somebody who wants a crisp result will accept a
@@ -228,12 +235,13 @@ What you just did is the real work with this software. But it is only
 the beginning.
 
 > **Nothing you can break.** Double-clicking any slider resets that slider
-> to its default, and the **Default** button next to the slot buttons
-> restores the factory settings altogether. Turn every knob you like;
+> to its default, the **Default** button next to the slot buttons
+> restores the factory settings altogether, and **Saved** below it goes
+> back to the recipe saved for this scene. Turn every knob you like;
 > there is always a way back.
 
 
-![The great Default button](images/S_005_2026.08.12.png)
+![The great Default button](images/27-slotsDefault.png)
 
 ### 2.2.D Saving the recipe
 
@@ -695,6 +703,11 @@ spotting a change than at describing a difference.
 For two views that are not neighbours in the cycle, the number keys do
 the same job.
 
+Holding `o` shows the input frame in place of the current view, for as
+long as the key is down — a flip to the scan without leaving the view
+you are on, and the quickest check that nothing was added that the
+film did not hold.
+
 Flipping stops where flowQt stops: two settings, two runs of the
 batch, two versions of a recipe cannot be shown side by side. Key `p`
 extends it beyond the program. It writes the view you are looking at
@@ -743,6 +756,73 @@ divider on a specific detail — an edge, a face, a caption — and sweep
 it back and forth. Structure that sits in the same place on both sides
 passes through the line without moving; anything misaligned jumps as
 the line crosses it.
+
+## 4.6 Test strips
+
+In the darkroom, the exposure time for a print was found with a test
+strip: one strip of paper, exposed in steps of increasing time, laid
+over the important part of the picture. Nobody computed the right
+time; it could be read off the strip. The test strips of flowQt do the
+same for the Enhance stage.
+
+Key `a` divides the Output view into five vertical strips, each
+computed with a different value of one Enhance parameter, the current
+one in the middle. Instead of flipping between two settings, you see
+five at once, and the boundaries between the strips are where you
+compare: a structure running across a boundary shows directly what the
+next step changes. Press `a` again to switch between the two layouts,
+and once more to switch the strips off; `Shift+a` goes the other way.
+If you are on another view, `a` switches to Output first.
+
+In the **full** layout each strip shows its own part of the view. In
+the **slice** layout all five show the content of the middle strip, so
+the same detail sits side by side five times. Dragging sideways moves
+that content; the strips stay where they are.
+
+![Test strips, full layout: amount from 0.25 to 20](images/26-stripsFull.png)
+
+The two layouts answer different questions. **full** shows how the
+parameter acts across the picture — on sky, on edges, on texture —
+and where a structure runs across a boundary, that boundary is the
+place to compare. **slice** puts one detail next to itself five times.
+That is the direct comparison, and it is the one that survives strong
+zoom: at 4× or 8×, where grain, the finest edges and the first signs
+of a halo become visible, the full layout would leave only a sliver of
+each strip, while slice still shows the same spot five times.
+
+![Test strips, slice layout: amount from 4.25 to 10.25](images/22-stripsAmount.png)
+
+The strips vary `amount` unless you click the name of another
+parameter, `full` or `gamma`. `base` is left out on purpose: raising it
+does not tune the texture weighting, it switches it off (8.3.B). The name of the parameter the strips
+vary is shown in yellow, and it is written above the middle strip
+together with its value.
+
+A click on a strip takes over its value; the strips then centre on it.
+A left click on the middle strip makes the steps between the strips
+finer, a right click coarser. That is the way to use them: start with
+a coarse step, so that both ends — too little and too much — are in
+the picture at once, take over the strip that looks best, and refine
+until neighbouring strips are hard to tell apart. The clicks into the
+middle change the step, not the value. Shift-click on a neighbour takes it over
+and switches to the finer step in one go, and Ctrl-click to the
+coarser one. Where a step would leave the range of the parameter, the
+place stays empty, so the middle strip always shows the current value.
+
+Holding `o` shows the original input frame in the middle strip,
+between the processed values around it. Sharpening can invent things —
+seams along edges, a texture the scan never had — and a result can
+look convincing while no longer belonging to the film. Against the
+original, the question is not whether it looks good, but whether it
+was there:
+
+![The same strips with `o` held: the scan in the middle](images/23-stripsOriginal.png)
+
+`p` and `u` save and record what you see, strips, marks and values
+included. The file name lists the values from left to right,
+`…_slice-amount_4.25-5.75-orig-8.75-10.25.png`, with `orig` where the
+original was shown. `Ctrl+a` switches the labels off if they are in
+the way.
 
 
 ---
@@ -911,6 +991,8 @@ for most material.
 The main control of the Enhance stage is `amount`. At 0 the stage is
 switched off; useful values lie roughly between 1.5 and 4.0, and where
 in that range is a matter of taste (2.2.C, "Set amount right").
+The test strips (4.6) find it fastest; once `amount` sits, `full` and
+`gamma` can be tested the same way.
 
 Two comparisons help, and they show different things. Flip against
 `Input` (keys `1` and `2`, or Up/Down) to see how far the picture has
@@ -1496,6 +1578,9 @@ Chapter 2.2 ("One slider to rule them all") walks through it at 0, at
 maximum, and in between; 5.7 ("Enhance last") says what to judge it
 by.
 
+A click on its name makes `amount` the parameter of the test strips
+(4.6) again; it is the one they start with.
+
 ### 8.3.B texture tab — `full` · `gamma` · `base`
 
 These three decide *where* the Enhance stage does its work — the shape
@@ -1508,6 +1593,14 @@ usual starting point.
 
 What the three do, and how to read the plot and the histogram while
 setting them, is chapter 7.
+
+A click on the name of `full` or `gamma` makes the test strips (4.6)
+vary it. `base` is left out on purpose. It is the weight the stage
+gives to smooth areas, and raising it does not tune the stage, it takes
+it apart: with `base` near 1, everything the stage has measured about
+texture — the histogram, `full`, `gamma` — is discarded, and what
+remains is plain sharpening wherever the trust lets it through. That
+can be had more simply from any sharpening filter.
 
 ### 8.3.C filter tab — guided / gauss · `sigma` · `eps`
 
@@ -1538,13 +1631,14 @@ flowQt rather than next to your material. A slot holds every setting,
 including the ones the current mode does not use; a recipe file keeps
 only what the mode needs.
 
-![The slot buttons](images/Screenshot_2026-08-13_125143.png)
+![The slot buttons: two with notes, the bold one matches the current settings](images/25-slots.png)
 
 - **Left click** loads a slot.
 - **Right click** stores the current settings in it.
 - **Shift + right** clears it, after asking.
-- **Ctrl + right** attaches a short note, which then shows up in the
-  tooltip along with the main values.
+- **Ctrl + right** attaches a short note. Its beginning replaces the
+  name on the button; the whole note shows up in the tooltip along
+  with the main values.
 
 A slot that holds something carries a `●` behind its name, and it
 lights up when its contents match what you have set right now. That is
@@ -1553,6 +1647,10 @@ stored set or have drifted away from it.
 
 `Default` (key `d`) restores the factory settings and behaves like a
 slot in every other respect.
+
+**Saved** loads the recipe of the scene — its `cineflow.json` — and
+with it takes back whatever you tried since. It is only active when
+there is one and the settings on screen differ from it.
 
 **Load …** reads settings from any JSON file that holds them — a
 `cineflow.json`, the `cineflow_run.json` from a batch run, or a recipe

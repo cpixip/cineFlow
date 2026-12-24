@@ -28,7 +28,7 @@ import numpy as np
 
 from cineflow_defaults import DEFAULT_CONFIG, SCENE_PARAMS, EPS_GUARD
 
-VERSION = "3.0"
+VERSION = "3.1"
 import cinemedia
 from cinemedia import VIDEO_EXTS, IMAGE_EXTS as _IMAGE_EXTS
 import cineio
@@ -1016,6 +1016,15 @@ def _apply_dustB_stage(data, cfg):
     return data
 
 def _sharpen(base_img, trust_mean, cfg):
+    texture, tex_w, gate, detail = _sharp_parts(base_img, trust_mean, cfg)
+    out = base_img + detail[..., None] * cfg["sharp_amount"] * gate[..., None]
+    return np.clip(out, 0.0, 1.0), texture, tex_w, gate
+
+def sharpen_delta(base_img, trust_mean, cfg):
+    _texture, _tex_w, gate, detail = _sharp_parts(base_img, trust_mean, cfg)
+    return detail * gate
+
+def _sharp_parts(base_img, trust_mean, cfg):
     luma = to_gray(base_img)
 
     r = 4
@@ -1033,9 +1042,7 @@ def _sharpen(base_img, trust_mean, cfg):
     luma_smooth = _smooth_detail(luma, cfg["detail_sigma"],
                                  cfg["detail_filter"], cfg["detail_eps"])
     detail = luma - luma_smooth
-
-    out = base_img + detail[..., None] * cfg["sharp_amount"] * gate[..., None]
-    return np.clip(out, 0.0, 1.0), texture, tex_w, gate
+    return texture, tex_w, gate, detail
 
 def _apply_sharp_stage(data, cfg):
     if "fuse_best" not in data:

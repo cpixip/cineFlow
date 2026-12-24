@@ -43,7 +43,7 @@ for _sub in ("Qt5", "Qt"):
 
 from PyQt5.QtCore import (QEvent, QObject, QPoint, QRect, QRectF,
                           Qt, QThread, QTimer, pyqtSignal, pyqtSlot)
-from PyQt5.QtGui import (QColor, QCursor, QImage, QPainter,
+from PyQt5.QtGui import (QColor, QCursor, QFontMetrics, QImage, QPainter,
                          QPalette, QPen)
 from PyQt5.QtWidgets import (QApplication, QComboBox,
                              QDialog, QDoubleSpinBox, QFileDialog, QFrame,
@@ -56,7 +56,7 @@ from PyQt5.QtWidgets import (QApplication, QComboBox,
                              QTabWidget, QVBoxLayout, QWidget)
 
 _NEED = (("cineflow_defaults", (3, 0)), ("cineio", (3, 0)),
-         ("flowcore", (3, 0)), ("cinemedia", (1, 0)))
+         ("flowcore", (3, 1)), ("cinemedia", (1, 0)))
 
 def _stale_files(need=_NEED):
     out = []
@@ -150,6 +150,22 @@ def _rgb_shadow(d, ev):
 
 RESULT_VIEW = "output"
 COPY = "copy"
+
+SLOT_LABEL_MAX = 14
+STRIP_OFF, STRIP_FULL, STRIP_SLICE = 0, 1, 2
+STRIP_MODES = ("off", "full", "slice")
+STRIP_N = 5
+STRIP_EMPTY = 32
+STRIP_STEPS = (5.0, 3.0, 2.0, 1.5, 1.0, 0.5, 0.25)
+STRIP_START = 2.0
+STRIP_PARAMS = {
+    "sharp_amount": ("amount", STRIP_STEPS, STRIP_START, "strip_amount_step", False),
+    "sharp_gamma":  ("gamma", (1.0, 0.5, 0.3, 0.2, 0.1), 0.2, "strip_gamma_step", False),
+    "sharp_full":   ("full", (2.0, 1.5, 1.25, 1.1), 1.5, "strip_full_factor", True),
+}
+STRIP_PICK_CSS = "color:#ffc850; font-weight:600;"
+_SHIFT = int(Qt.ShiftModifier)
+_CTRL = int(Qt.ControlModifier)
 
 VIRTUAL_VIEWS = {
     "flow_fw_rel":        "flow_fw",
@@ -328,7 +344,7 @@ if _bad_offset or _bad_cycle or _bad_order or _bad_label:
 
 def _load_settings():
     s = {_DIR_KEY: "", "start_frame": 0, "cycle": list(DEFAULT_CYCLE),
-         "slots": {}}
+         "slots": {}, "strip_amount_step": STRIP_START}
     if os.path.isfile(_SETTINGS):
         try:
             import json
@@ -526,14 +542,22 @@ class Status(QWidget):
         self._pad = max(4, fm.height() // 3)
         self._lab_w = fm.horizontalAdvance("VRAM") + fm.height()
         self._bar_h = max(3, fm.height() // 5)
-        rows = 2 if self.vram else 1
+        rows = len(self._warn_rows())
         need = (self._pad
                 + 2 * (self._row + self._gap)
                 + self._bar_h + self._gap
-                + self._row
-                + rows * (self._row + self._gap)
+                + ((3 * self._gap + rows * (self._row + self._gap)) if rows else 0)
                 + self._pad)
         self.setMinimumHeight(need)
+        self.setMaximumHeight(need)
+
+    def _warn_rows(self):
+        rows = []
+        if self.backend and self.backend_warn:
+            rows.append(("Flow", self.backend, True))
+        if self.vram:
+            rows.append(("VRAM", self.vram, True))
+        return rows
 
     def changeEvent(self, ev):
         if ev.type() == QEvent.FontChange:
@@ -569,8 +593,12 @@ class Status(QWidget):
         self.update()
 
     def set_state(self, backend=None, backend_warn=False):
+        before = len(self._warn_rows())
         if backend is not None: self.backend = backend
         self.backend_warn = backend_warn
+        if len(self._warn_rows()) != before:
+            self._relayout()
+            self.updateGeometry()
         self.update()
 
     def _tick(self):
@@ -620,15 +648,12 @@ class Status(QWidget):
             p.drawText(QRect(pad, y, w - 2 * pad, row), Qt.AlignLeft, "ready")
             y += row + gap
 
-        y += gap
+        rows = self._warn_rows()
+        if not rows:
+            return
+        y = pad + 2 * (row + gap) + self._bar_h + gap
         p.fillRect(pad, y, w - 2 * pad, 1, QColor(58, 58, 62))
         y += gap + gap
-
-        rows = []
-        if self.backend:
-            rows.append(("Flow", self.backend, self.backend_warn))
-        if self.vram:
-            rows.append(("VRAM", self.vram, True))
         lw = self._lab_w
         for label, val, warn in rows:
             p.setPen(QPen(QColor(125, 131, 139)))
@@ -719,9 +744,16 @@ class Canvas(QLabel):
         self._drop_hint = False
         self._message = None
         self.badge = ""
+        self.strips = None
+        self._bands = {}
+        self.slice_dx = 0.0
+        self.strip_labels = True
+        self.strip_marks_hidden = False
+        self._click = None
 
     dropped = pyqtSignal(str)
     droppedConfig = pyqtSignal(str)
+    stripClicked = pyqtSignal(int, int, int)
     toggleZoom = pyqtSignal()
     zoomStep = pyqtSignal(int)
     zoomInfo = pyqtSignal()
@@ -905,10 +937,64 @@ class Canvas(QLabel):
             self._last_zoom_i = self.zoom_i
         self.update()
 
+    def _strip_bounds(self):
+        h, w = self._img.shape[:2]
+        n = len(self.strips["values"])
+        ox, _ = self._view_origin()
+        vis = min(w - ox, self.width() / self.scale())
+        return [int(round(ox + vis * k / n)) for k in range(n + 1)]
+
+    def strip_at(self, x):
+        if self._img is None or not self.strips:
+            return None
+        b = self._strip_bounds()
+        xi, _ = self.img_from_screen(x, 0.0)
+        for k in range(len(b) - 1):
+            if b[k] <= xi < b[k + 1]:
+                return k
+        return None
+
     def _compose(self):
         if self._img is None:
             return None
         img = self._img
+        if self.strips:
+            st = self.strips
+            out = img.copy()
+            b = self._strip_bounds()
+            c = st["center"]
+            w = img.shape[1]
+            sl = bool(st.get("slice"))
+            orig = st.get("orig")
+            if orig is not None and not sl:
+                out[:, b[c]:b[c + 1]] = orig[:, b[c]:b[c + 1]]
+            if sl:
+                wc = b[c + 1] - b[c]
+                self.slice_dx = float(min(max(self.slice_dx, -b[c]), w - wc - b[c]))
+                src = b[c] + int(round(self.slice_dx))
+            keep = {}
+            for k, v in enumerate(st["values"]):
+                if b[k + 1] <= b[k] or (k == c and not sl):
+                    continue
+                if v is None:
+                    out[:, b[k]:b[k + 1]] = STRIP_EMPTY
+                    continue
+                x0, x1 = b[k], b[k + 1]
+                if sl:
+                    wk = x1 - x0
+                    x1 = min(w, src + wk)
+                    x0 = max(0, x1 - wk)
+                    if k == c:
+                        out[:, b[k]:b[k + 1]] = (orig if orig is not None else img)[:, x0:x1]
+                        continue
+                key = (id(st), k, b[k], b[k + 1], x0)
+                band = self._bands.get(key)
+                if band is None:
+                    band = st["render"](x0, x1, v)
+                keep[key] = band
+                out[:, b[k]:b[k + 1]] = band
+            self._bands = keep
+            return out
         if self.split_mode and self._ref is not None:
             ref = self._ref
             if ref.shape[:2] != img.shape[:2]:
@@ -964,6 +1050,8 @@ class Canvas(QLabel):
         hard = (not self.is_fit()) and self.ZOOM_LEVELS[self.zoom_i] >= 2.0
         p.setRenderHint(QPainter.SmoothPixmapTransform, not hard)
         p.drawImage(drect, qim, srect)
+        if self.strips and not self.strip_marks_hidden:
+            self._paint_strip_marks(p, drect)
         if self.badge:
             f = p.font(); f.setPointSize(10); p.setFont(f)
             r = self.rect().adjusted(0, 6, -10, 0)
@@ -971,6 +1059,59 @@ class Canvas(QLabel):
             p.drawText(r.translated(1, 1), Qt.AlignRight | Qt.AlignTop, self.badge)
             p.setPen(QPen(QColor(255, 200, 80)))
             p.drawText(r, Qt.AlignRight | Qt.AlignTop, self.badge)
+
+    def _paint_strip_marks(self, p, drect, xs=None, k_px=1.0):
+        if xs is None:
+            xs = [self.screen_from_img(x, 0.0)[0] for x in self._strip_bounds()]
+        top, bot = drect.top(), drect.bottom()
+        tick = max(6, int(self.fontMetrics().height() * 0.6)) * k_px
+        thin = max(1, int(round(k_px)))
+        c = self.strips["center"]
+        for k, x in enumerate(xs[1:-1], start=1):
+            edge = k in (c, c + 1)
+            p.setPen(QPen(QColor(255, 200, 80, 210), 2 * thin) if edge
+                     else QPen(QColor(200, 200, 200, 70), thin))
+            p.drawLine(int(round(x)), int(top + tick), int(round(x)), int(bot - tick))
+        p.setPen(QPen(QColor(255, 200, 80), 2 * thin))
+        for x in xs[1:-1]:
+            p.drawLine(int(round(x)), int(top), int(round(x)), int(top + tick))
+            p.drawLine(int(round(x)), int(bot - tick), int(round(x)), int(bot))
+        if not self.strip_labels:
+            return
+        f = p.font(); f.setPointSize(10)
+        if k_px != 1.0:
+            f.setPixelSize(max(10, int(round(QFontMetrics(f).height() * 0.8 * k_px))))
+        for k, lab in enumerate(self.strips["labels"]):
+            if k == c and self.strips.get("orig") is not None:
+                lab = "original"
+            f.setBold(k == c); p.setFont(f)
+            r = QRect(int(xs[k]), int(top + tick + 2 * thin), int(xs[k + 1] - xs[k]),
+                      int(20 * k_px))
+            p.setPen(QPen(QColor(0, 0, 0)))
+            p.drawText(r.translated(thin, thin), Qt.AlignHCenter | Qt.AlignTop, lab)
+            p.setPen(QPen(QColor(255, 200, 80)))
+            p.drawText(r, Qt.AlignHCenter | Qt.AlignTop, lab)
+
+    def strip_snapshot(self):
+        if self._img is None or not self.strips:
+            return None
+        comp = self._compose()
+        h, w = comp.shape[:2]
+        b = self._strip_bounds()
+        _ox, oy = self._view_origin()
+        y0 = int(round(oy)); y1 = min(h, int(round(oy + self.height() / self.scale())))
+        rgb = np.ascontiguousarray(cv2.cvtColor(comp[y0:y1, b[0]:b[-1]], cv2.COLOR_BGR2RGB))
+        ch, cw = rgb.shape[:2]
+        qim = QImage(rgb.data, cw, ch, 3 * cw, QImage.Format_RGB888).copy()
+        p = QPainter(qim)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.TextAntialiasing)
+        self._paint_strip_marks(p, QRectF(0, 0, cw, ch), xs=[x - b[0] for x in b],
+                                k_px=1.0 / self.scale())
+        p.end()
+        ptr = qim.constBits(); ptr.setsize(qim.byteCount())
+        out = np.frombuffer(ptr, np.uint8).reshape(ch, qim.bytesPerLine())[:, :3 * cw]
+        return cv2.cvtColor(out.reshape(ch, cw, 3), cv2.COLOR_RGB2BGR)
 
     SPLIT_GRAB = 12
 
@@ -982,15 +1123,17 @@ class Canvas(QLabel):
         return int(round(sx))
 
     def mousePressEvent(self, ev):
+        if self.strips:
+            self._click = (ev.pos(), int(ev.button()), int(ev.modifiers()))
         if ev.button() != Qt.LeftButton:
             return
-        if self.split_mode:
+        if self.split_mode and not self.strips:
             sx = self._split_screen_x()
             if sx is not None and abs(ev.x() - sx) <= self.SPLIT_GRAB:
                 self._drag_split = True
                 self._set_split_from_x(ev.x())
                 return
-        if not self.is_fit():
+        if not self.is_fit() or (self.strips and self.strips.get("slice")):
             self._drag = ev.pos()
 
     def mouseMoveEvent(self, ev):
@@ -999,7 +1142,12 @@ class Canvas(QLabel):
         elif self._drag is not None:
             d = ev.pos() - self._drag
             s = self.scale() or 1.0
-            self._pan -= QPoint(int(round(d.x() / s)), int(round(d.y() / s)))
+            if self.strips and self.strips.get("slice"):
+                self.slice_dx -= d.x() / s
+                if not self.is_fit():
+                    self._pan -= QPoint(0, int(round(d.y() / s)))
+            else:
+                self._pan -= QPoint(int(round(d.x() / s)), int(round(d.y() / s)))
             self._drag = ev.pos()
             self.update()
         elif self.split_mode:
@@ -1012,6 +1160,11 @@ class Canvas(QLabel):
     def mouseReleaseEvent(self, ev):
         self._drag = None
         self._drag_split = False
+        c, self._click = self._click, None
+        if self.strips and c is not None and (ev.pos() - c[0]).manhattanLength() < 5:
+            k = self.strip_at(ev.x())
+            if k is not None:
+                self.stripClicked.emit(k, c[1], c[2])
 
     def mouseDoubleClickEvent(self, ev):
         if ev.button() != Qt.LeftButton:
@@ -1019,6 +1172,7 @@ class Canvas(QLabel):
             return
         self._drag = None
         self._drag_split = False
+        self._click = None
         self.toggleZoom.emit()
 
     def wheelEvent(self, ev):
@@ -1781,7 +1935,8 @@ class AutoplayRecorder:
         key = self.m._current_view()
         if data_key(key) not in self.m.data:
             return None
-        img = self.m.canvas._compose()
+        cv = self.m.canvas
+        img = cv.strip_snapshot() if cv.strips else cv._compose()
         if img is None:
             return None
         if img.ndim == 2:
@@ -1795,6 +1950,7 @@ class SlotManager:
         self.names = []
         self.buttons = {}
         self.btn_default = None
+        self.btn_saved = None
 
     def build_box(self):
         gP = QGroupBox("Slots  (Shift+right = clear \u00b7 Ctrl+right = note)")
@@ -1813,15 +1969,23 @@ class SlotManager:
         b_def.clicked.connect(self.m._reset_defaults)
         lP.addWidget(b_def, 0, 0)
 
+        b_sav = QPushButton("Saved")
+        self.btn_saved = b_sav
+        b_sav.setToolTip("Back to the scene's saved recipe (its cineflow.json).\n"
+                         "Active only when there is one and the current settings differ.")
+        b_sav.clicked.connect(self.m._revert_saved)
+        b_sav.setEnabled(False)
+        lP.addWidget(b_sav, 1, 0)
+
         b_load = QPushButton("Load \u2026")
         b_load.setToolTip(
             "Load a recipe from a cineflow.json (or a cineFlow run log).\n"
             "Only known parameters are taken; anything else is ignored,\n"
             "and what the file does not mention stays as it is.")
         b_load.clicked.connect(self.m._choose_config)
-        lP.addWidget(b_load, 1, 0)
+        lP.addWidget(b_load, 2, 0)
 
-        per_row = 3
+        per_row = 2
         for i, nm in enumerate(self.names):
             row, col = divmod(i, per_row)
             b = SlotButton(f"Slot {nm}")
@@ -1931,6 +2095,11 @@ class SlotManager:
         button.setStyleSheet("color:#e0554a;" if flash else "")
 
     def refresh(self):
+        if self.btn_saved is not None:
+            m = self.m
+            hat = bool(getattr(m, "folder", None)) and \
+                os.path.isfile(scene_config_path(m.folder))
+            self.btn_saved.setEnabled(hat and bool(getattr(m, "_dirty", False)))
         if self.btn_default is not None:
             def_snap = {k: fcore.DEFAULT_CONFIG[k]
                         for k in SCENE_PARAMS if k in fcore.DEFAULT_CONFIG}
@@ -1941,8 +2110,11 @@ class SlotManager:
         for nm, b in self.buttons.items():
             slot = self.m._settings["slots"].get(nm)
             if slot:
-                b.setText(f"Slot {nm} \u25cf")
                 note = slot.get("_note", "")
+                short = " ".join(str(note).split())
+                if len(short) > SLOT_LABEL_MAX:
+                    short = short[:SLOT_LABEL_MAX - 1].rstrip() + "\u2026"
+                b.setText(f"{short or 'Slot ' + nm} \u25cf")
                 head = f"<b>{note}</b><br>" if note else ""
                 vals = "<br>".join(f"&nbsp;&nbsp;{k} = {slot[k]}" for k in
                                    ("mode", "context", "sharp_amount",
@@ -1980,6 +2152,10 @@ class Main(QMainWindow):
         self._slider_moved = False
         self._split_unavailable = None
         self.shadow_ev = 0.0
+        self.strips_mode = STRIP_OFF
+        self._orig_held = False
+        self._strip_delta = None
+        self._strip_pending = None
         self._hf_cache_key = None
         self._hf_cache_txt = ""
         self.cfg["_neighbor_offset"] = 1
@@ -1991,10 +2167,19 @@ class Main(QMainWindow):
         self._frame_size = None
         self._settings = _load_settings()
         self.cycle = list(self._settings["cycle"])
+        self.strip_param = "sharp_amount"
+        self._strip_step_of = {k: self._strip_start(k) for k in STRIP_PARAMS}
         self.cyc_i = 0
         self._peek_key = None
 
         self._build_ui()
+        for k in STRIP_PARAMS:
+            w = self.params.get(k)
+            if w is not None:
+                w.lbl.mousePressEvent = (lambda ev, k=k: self._strip_label_press(ev, k))
+                tip = w.lbl.toolTip()
+                w.lbl.setToolTip((tip + "\n" if tip else "") +
+                                 "Click: the strips (a) vary this parameter")
         self._sync_backend_ui()
         self._sync_e_enabled()
         self._refresh_plot()
@@ -2324,6 +2509,7 @@ class Main(QMainWindow):
         self.canvas.dropped.connect(self._load_folder)
         self.canvas.droppedConfig.connect(self._load_config_file)
         self.canvas.toggleZoom.connect(self._toggle_zoom)
+        self.canvas.stripClicked.connect(self._strip_click)
         self.canvas.zoomStep.connect(
             lambda d: self._zoom_step(
                 d, anchor=self.canvas.mapFromGlobal(QCursor.pos())))
@@ -2907,8 +3093,12 @@ class Main(QMainWindow):
                 f"View \u201c{key}\u201d is not computed.", 4000)
             return
 
-        fn = display_fn(key, self.cfg, self.shadow_ev)
-        img = fn(self.data[data_key(key)])
+        strips = self.canvas.strips is not None
+        if strips:
+            img = self.canvas.strip_snapshot()
+        else:
+            fn = display_fn(key, self.cfg, self.shadow_ev)
+            img = fn(self.data[data_key(key)])
         if img.ndim == 2:
             img = np.stack([img] * 3, axis=-1)
 
@@ -2926,7 +3116,8 @@ class Main(QMainWindow):
                    f"_sc{self.cfg['downscale']:g}"
                    f"_ctx{self.cfg['context']}"
                    f"_sx{self.cfg['sharp_amount']:g}"
-                   + (f"_shadow+{self.shadow_ev:g}EV" if self.shadow_ev else ""))
+                   + (f"_shadow+{self.shadow_ev:g}EV" if self.shadow_ev else "")
+                   + (self._strip_tag() if strips else ""))
             p = os.path.join(out, tag + ".png")
             n = 1
             while os.path.exists(p):
@@ -3089,10 +3280,20 @@ class Main(QMainWindow):
         self._view_changed(None)
 
     def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.KeyRelease and ev.key() == Qt.Key_O:
+            if not ev.isAutoRepeat() and self._orig_held:
+                self._strip_orig(False)
+                return True
+            return False
         if ev.type() != QEvent.KeyPress:
             return False
         if QApplication.activeModalWidget() is not None:
             return False
+        if ev.key() == Qt.Key_O and self.data is not None and not ev.modifiers() & (
+                Qt.ControlModifier | Qt.AltModifier):
+            if not ev.isAutoRepeat() and not self._orig_held:
+                self._strip_orig(True)
+            return True
         fw = QApplication.focusWidget()
         if isinstance(fw, (QLineEdit,)) or (
                 isinstance(fw, (QSpinBox, QDoubleSpinBox)) and fw.hasFocus()):
@@ -3174,6 +3375,12 @@ class Main(QMainWindow):
                 % self.cb_splitref.count())
         elif k == Qt.Key_G:
             self.cb_filter.setCurrentIndex(1 - self.cb_filter.currentIndex())
+        elif k == Qt.Key_A:
+            if mods & Qt.ControlModifier:
+                self.canvas.strip_labels = not self.canvas.strip_labels
+                self.canvas.update()
+            else:
+                self._strips_cycle(-1 if (mods & Qt.ShiftModifier) else +1)
         elif k == Qt.Key_R:
             n = self.cb_backend.count()
             if self._is_copy():
@@ -3253,6 +3460,7 @@ class Main(QMainWindow):
         job = Job(tier, self.idx, self.files, cfg, eff_backend,
                   active, data=data, serial=self._serial)
         job.reason = reason
+        self._busy = True
         self.submit.emit(job)
 
     @pyqtSlot(str, int)
@@ -3358,6 +3566,14 @@ class Main(QMainWindow):
             ("", "  in between with the Shadows slider; view only;"),
             ("", "  p and REC record what is shown and note the step)"),
             ("g", "detail filter (guided/gauss)"),
+            ("a / Shift+a", "strips: off \u2192 full \u2192 slice / backwards (on Output)"),
+            ("", "  5 strips of the current view, each with another value"),
+            ("", "  click a strip: take its value (Shift: finer, Ctrl: coarser step)"),
+            ("", "  middle strip: left click finer step, right click coarser"),
+            ("", "  slice: drag sideways to move the content of the strips"),
+            ("click a name", "amount / full / gamma: what the strips vary (start: amount)"),
+            ("Ctrl+a", "strips: labels on/off"),
+            ("o (hold)", "the original (input) -- with strips in the middle strip"),
             ("r", "Backend (RAFT/DIS)"),
             ("", ""),
             ("Autoplay & recording", ""),
@@ -3393,7 +3609,8 @@ class Main(QMainWindow):
         box.setWindowTitle("Keyboard shortcuts")
         box.setTextFormat(Qt.PlainText)
         box.setText("\n".join(lines))
-        box.setStyleSheet("QLabel{font-family:monospace;}")
+        box.setStyleSheet("QLabel{font-family: Consolas, 'DejaVu Sans Mono', "
+                          "'Courier New', monospace;}")
         box.exec_()
 
     def _sync_mode_labels(self):
@@ -3623,6 +3840,16 @@ class Main(QMainWindow):
                 f"sharp_amount={preset.get('sharp_amount')}, "
                 f"full={preset.get('sharp_full')}", 6000)
 
+    def _revert_saved(self):
+        if not getattr(self, "folder", None):
+            return
+        p = scene_config_path(self.folder)
+        saved = self._read_scene_cfg(p) if os.path.isfile(p) else None
+        if not saved:
+            self.statusBar().showMessage("no readable cineflow.json for this scene", 4000)
+            return
+        self._apply_preset(saved, "Saved")
+
     def _reset_defaults(self):
         self._apply_preset(
             {k: fcore.DEFAULT_CONFIG[k] for k in SCENE_PARAMS}, "Default")
@@ -3782,6 +4009,7 @@ class Main(QMainWindow):
         self._zoom_changed(self.canvas.zoom_i + d, anchor=anchor)
 
     def _toggle_zoom(self):
+        self._strip_cancel_click()
         c = self.canvas
         self._zoom_changed(c._last_zoom_i if c.is_fit() else 0,
                            anchor=self._window_center())
@@ -3835,6 +4063,8 @@ class Main(QMainWindow):
         if self.data is None:
             return
         key = self._current_view()
+        if self._orig_held and not self.strips_on and "input" in self.data:
+            key = "input"
         if data_key(key) not in self.data:
             off = int(self.cfg.get("_neighbor_offset", 1))
             j = self.idx + off
@@ -3851,9 +4081,13 @@ class Main(QMainWindow):
                     f"\u2014 the frame passes through unchanged.\n\n"
                     f"Input and Output show it.")
             else:
+                try:
+                    name = self._view_label_dyn(self._cycle_entry())
+                except Exception:
+                    name = key
                 self.canvas.show_message(
-                    f"View \u201c{key}\u201d is not computed for this "
-                    f"state.")
+                    f"{name}: computing \u2026" if self._busy else
+                    f"{name}: not computed yet for this frame and these settings.")
             return
         fn = display_fn(key, self.cfg, self.shadow_ev)
         img = fn(self.data[data_key(key)])
@@ -3867,10 +4101,304 @@ class Main(QMainWindow):
             else:
                 self._split_unavailable = ref_key
         self._sync_split_labels()
-        self.canvas.badge = (f"shadows +{self.shadow_ev:g} EV"
-                             if self.shadow_ev else "")
+        self.canvas.badge = "  ".join(t for t in (
+            "original" if key == "input" and self._orig_held else "",
+            f"shadows +{self.shadow_ev:g} EV" if self.shadow_ev else "") if t)
+        self.canvas.strips = (self._strip_images()
+                              if self.strips_on and key == self._result_key() else None)
+        if self.canvas.strips is not None:
+            self.canvas.strips["slice"] = (self.strips_mode == STRIP_SLICE)
+            if self._orig_held:
+                self.canvas.strips["orig"] = self._strip_orig_image(img)
+        self.canvas.strip_marks_hidden = bool(self._busy)
         self.canvas.set_images(img, ref, view_key=key, clear_ref=(ref is None))
         self._update_stats()
+
+    def _strip_start(self, key=None):
+        _n, _steps, start, skey, factor = STRIP_PARAMS[key or self.strip_param]
+        try:
+            v = float(self._settings.get(skey, start))
+        except (TypeError, ValueError):
+            v = start
+        return v if v > (1.0 if factor else 0.0) else start
+
+    @property
+    def _strip_step(self):
+        return self._strip_step_of[self.strip_param]
+
+    @_strip_step.setter
+    def _strip_step(self, v):
+        self._strip_step_of[self.strip_param] = v
+
+    def _strip_steps(self):
+        steps = STRIP_PARAMS[self.strip_param][1]
+        return tuple(sorted(set(steps) | {self._strip_start()}, reverse=True))
+
+    def _strip_name(self):
+        return STRIP_PARAMS[self.strip_param][0]
+
+    def _strip_pick(self, key):
+        if key not in STRIP_PARAMS:
+            return
+        self.strip_param = key
+        self._strip_mark()
+        if self.strips_on:
+            self._redraw()
+            self._strip_status()
+        else:
+            self.statusBar().showMessage(f"strips will vary {self._strip_name()} (a)", 3000)
+
+    def _strip_tag(self):
+        st = self.canvas.strips
+        c = st["center"]
+        vals = []
+        for i, v in enumerate(st["values"]):
+            if v is None:
+                continue
+            vals.append("orig" if (i == c and st.get("orig") is not None) else f"{v:g}")
+        return (("_slice-" if st.get("slice") else "_strips-")
+                + self._strip_name() + "_" + "-".join(vals))
+
+    def _strip_label_press(self, ev, key):
+        if ev.button() == Qt.LeftButton:
+            self._strip_pick(key)
+        ev.ignore()
+
+    def _strip_mark(self):
+        for k in STRIP_PARAMS:
+            w = self.params.get(k)
+            if w is not None:
+                w.lbl.setStyleSheet(STRIP_PICK_CSS if (self.strips_on and k == self.strip_param)
+                                    else "")
+
+    def _strip_values(self):
+        key = self.strip_param
+        p = self.params[key]
+        lo, hi = float(p.lo), float(p.hi)
+        cur = float(self.cfg.get(key, 0.0))
+        factor = STRIP_PARAMS[key][4]
+        dec = p.box.decimals() if hasattr(p.box, "decimals") else 3
+        half = STRIP_N // 2
+        vals = [None] * STRIP_N
+        vals[half] = cur
+        for sign, lim in ((-1, lo), (+1, hi)):
+            prev = cur
+            for k in range(1, half + 1):
+                if factor:
+                    v = cur * self._strip_step ** (sign * k)
+                else:
+                    v = cur + sign * k * self._strip_step
+                if not factor and not p.log and p.step > 0:
+                    v = round(v / p.step) * p.step
+                v = round(max(lo, v) if sign < 0 else min(hi, v), dec)
+                if prev is None or v == prev:
+                    prev = None
+                    continue
+                vals[half + sign * k] = v
+                prev = v
+        return vals, half
+
+    def _strip_ok(self, quiet=False):
+        why = None
+        if self._current_view() != self._result_key():
+            why = "strips work on the Output view only"
+        elif self._is_copy():
+            why = "mode copy has no Enhance stage"
+        elif self.data is None:
+            why = "nothing computed yet"
+        if why and not quiet:
+            self.statusBar().showMessage(why, 4000)
+        return why is None
+
+    @property
+    def strips_on(self):
+        return self.strips_mode != STRIP_OFF
+
+    def _strip_orig_image(self, out_img):
+        src = self.data.get("input") if self.data is not None else None
+        if src is None:
+            return None
+        o = display_fn("input", self.cfg, self.shadow_ev)(src)
+        if o.ndim == 2:
+            o = cv2.cvtColor(o, cv2.COLOR_GRAY2BGR)
+        return o if o.shape == out_img.shape else None
+
+    def _strip_orig(self, on):
+        self._orig_held = bool(on)
+        st = self.canvas.strips
+        if st is None:
+            self._redraw()
+            return
+        if on:
+            o = self._strip_orig_image(self.canvas._img)
+            if o is None:
+                self.statusBar().showMessage("original not available for this view", 3000)
+                self._orig_held = False
+                return
+            st["orig"] = o
+        else:
+            st.pop("orig", None)
+        self.canvas.update()
+
+    def _strips_cycle(self, step=+1):
+        new = (self.strips_mode + step) % len(STRIP_MODES)
+        off_view = self._current_view() != self._result_key()
+        if self.strips_on and off_view:
+            new = self.strips_mode
+        if new != STRIP_OFF and (off_view or not self.strips_on):
+            if off_view:
+                idx = next((i for i, v in enumerate(self.cycle)
+                            if self._mode_key(v) == self._result_key()), None)
+                if idx is not None:
+                    self._goto_view(idx)
+            if not self._strip_ok():
+                return
+        old = self.strips_mode
+        cv = self.canvas
+        if old == STRIP_SLICE and new != STRIP_SLICE:
+            if not cv.is_fit():
+                ox, oy = cv._view_origin()
+                cv._pan = QPoint(int(round(ox + cv.slice_dx)), int(round(oy)))
+            cv.slice_dx = 0.0
+        elif new == STRIP_SLICE and old != STRIP_SLICE:
+            cv.slice_dx = 0.0
+        self.strips_mode = new
+        self._redraw()
+        self._strip_status()
+
+    def _strip_status(self):
+        self._strip_mark()
+        if not self.strips_on:
+            self.statusBar().showMessage("strips off", 3000)
+            return
+        vals, c = self._strip_values()
+        txt = "  ·  ".join(f"[{v:g}]" if i == c else f"{v:g}"
+                           for i, v in enumerate(vals) if v is not None)
+        step = (f"factor {self._strip_step:g}" if STRIP_PARAMS[self.strip_param][4]
+                else f"step {self._strip_step:g}")
+        self.statusBar().showMessage(
+            f"{self._strip_name()} strips ({STRIP_MODES[self.strips_mode]}): {txt}"
+            f"   ({step})", 8000)
+
+    def _strip_parts(self):
+        if self.data is None or self._is_copy():
+            return None
+        mode = str(self.cfg.get("mode", "best"))
+        base = self.data.get(f"fuse_{mode}")
+        trust = self.data.get(f"trust_mean_{mode}")
+        if base is None or trust is None:
+            return None
+        key = self._strip_key(mode, base, trust)
+        if self._strip_delta is None or self._strip_delta[0] != key:
+            texture, _tw, _gate, detail = fcore._sharp_parts(base, trust, self.cfg)
+            self._strip_delta = (key, (texture, detail))
+        texture, detail = self._strip_delta[1]
+        return base, trust, texture, detail
+
+    def _strip_out(self, base, trust, texture, detail, cfg, cols=slice(None)):
+        t = np.clip(texture[:, cols] / cfg["sharp_full"], 0.0, 1.0) ** cfg["sharp_gamma"]
+        gate = (cfg["sharp_base"] + (1.0 - cfg["sharp_base"]) * t) * trust[:, cols]
+        return np.clip(base[:, cols] + cfg["sharp_amount"] * (detail[:, cols] * gate)[..., None],
+                       0.0, 1.0)
+
+    def _strip_images(self):
+        parts = self._strip_parts()
+        if parts is None:
+            return None
+        fn = display_fn(RESULT_VIEW, self.cfg, self.shadow_ev)
+        vals, c = self._strip_values()
+        key = self.strip_param
+
+        def render(x0, x1, v):
+            cfg = dict(self.cfg)
+            cfg[key] = v
+            return fn(self._strip_out(*parts, cfg, slice(x0, x1)))
+
+        labels = ["" if v is None else f"{v:g}" for v in vals]
+        labels[c] = f"{self._strip_name()} {labels[c]}"
+        return dict(values=vals, labels=labels, center=c, render=render)
+
+    def _strip_key(self, mode, base, trust):
+        sig = tuple(self.cfg.get(k) for k in ("detail_filter", "detail_sigma", "detail_eps"))
+        return (self.idx, mode, sig, id(base), id(trust), base.shape,
+                float(base[::61, ::61].sum()), float(trust[::61, ::61].sum()))
+
+    def _strip_ack(self):
+        self.canvas.strip_marks_hidden = True
+        self.canvas.repaint()
+
+    def _strip_set_output(self, v):
+        if self._strip_delta is None or self.data is None:
+            return False
+        mode = str(self.cfg.get("mode", "best"))
+        base = self.data.get(f"fuse_{mode}")
+        trust = self.data.get(f"trust_mean_{mode}")
+        if base is None or trust is None or \
+                self._strip_delta[0] != self._strip_key(mode, base, trust):
+            return False
+        cfg = dict(self.cfg)
+        cfg[self.strip_param] = v
+        texture, detail = self._strip_delta[1]
+        self.data[f"output_{mode}"] = self._strip_out(base, trust, texture, detail, cfg)
+        return True
+
+    def _strip_cancel_click(self):
+        t, self._strip_pending = self._strip_pending, None
+        if t is not None:
+            t.stop()
+
+    def _strip_click(self, k, button, mods):
+        if not self.strips_on or self.canvas.strips is None:
+            return
+        mods = int(mods)
+        if button == int(Qt.LeftButton) and not (mods & (_SHIFT | _CTRL)):
+            self._strip_cancel_click()
+            t = QTimer(self)
+            t.setSingleShot(True)
+            t.timeout.connect(lambda: self._strip_do(k, button, mods))
+            self._strip_pending = t
+            t.start(QApplication.doubleClickInterval())
+            return
+        self._strip_do(k, button, mods)
+
+    def _strip_do(self, k, button, mods):
+        self._strip_pending = None
+        mods = int(mods)
+        vals, c = self._strip_values()
+        if not (0 <= k < len(vals)) or vals[k] is None:
+            return
+        steps = self._strip_steps()
+        i = steps.index(self._strip_step) if self._strip_step in steps else 0
+        finer = min(len(steps) - 1, i + 1)
+        coarser = max(0, i - 1)
+        if k == c:
+            if button == int(Qt.LeftButton):
+                self._strip_step = steps[finer]
+            elif button == int(Qt.RightButton):
+                self._strip_step = steps[coarser]
+            else:
+                return
+            self._strip_ack()
+            self._redraw()
+            self._strip_status()
+            return
+        if button != int(Qt.LeftButton):
+            return
+        if mods & _SHIFT:
+            self._strip_step = steps[finer]
+        elif mods & _CTRL:
+            self._strip_step = steps[coarser]
+        v = vals[k]
+        self._strip_ack()
+        key = self.strip_param
+        p = self.params[key]
+        p.set_value(v)
+        p.changed.emit(key, v)
+        fast = self._strip_set_output(v)
+        if not fast or key != "sharp_amount":
+            p.released.emit(key)
+        self._redraw()
+        self._strip_status()
 
     def _update_status_state(self):
         eff, want = fcore.resolve_backend(self.cfg, None)
@@ -4137,7 +4665,7 @@ class Main(QMainWindow):
             self._sync_dirty()
             _b = (COPY if cfg.get("mode") == COPY else
                   f"{cfg.get('mode', '?')}, {cfg.get('flow_backend', '?')}, "
-                  f"r=\u00b1{cfg.get('context', '?')}")
+                  f"context=+-{cfg.get('context', '?')}")
             self.statusBar().showMessage(
                 f"config written ({_b}) \u2014 {path}", 6000)
             fcore.log("config", f"written: {os.path.basename(path)} ({_b})")

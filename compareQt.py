@@ -39,58 +39,13 @@ try:
 except ImportError:
     sys.exit("\ncompareQt: PyQt5 is not installed.\n         pip install PyQt5\n")
 
-_NEED = (("cineflow_defaults", (3, 0)), ("cineio", (3, 0)),
-         ("flowcore", (3, 0)), ("cinemedia", (1, 0)))
-
-def _stale_files(need=_NEED):
-    out = []
-    for name, ver in need:
-        mod = sys.modules.get(name)
-        if mod is None:
-            continue
-        try:
-            have = tuple(int(v) for v in str(getattr(mod, "VERSION", "0")).split(".")[:2])
-        except ValueError:
-            have = (0,)
-        if have < ver:
-            out.append("%s  (version %s, %s or newer needed)"
-                       % (getattr(mod, "__file__", name), getattr(mod, "VERSION", "none"),
-                          ".".join(str(v) for v in ver)))
-    return out
-
-def _loaded_files(need=_NEED):
-    import importlib.util
-    out = []
-    for name, _ in need:
-        try:
-            spec = importlib.util.find_spec(name)
-        except (ImportError, ValueError):
-            spec = None
-        out.append(spec.origin if spec and spec.origin else name + " (not found)")
-    return out
-
-def _fatal(prog, text):
-    global _APP
-    text = str(text).strip()
-    _APP = QApplication.instance() or QApplication(sys.argv)
-    QMessageBox.critical(None, prog, text)
-    sys.exit("\n" + text + "\n")
-
-try:
-    import flowcore as fcore
-    import cineio
-    import cinemedia
-    from cinemedia import VIDEO_EXTS, IMAGE_EXTS
-except ImportError as _e:
-    _fatal("compareQt", "compareQt: %s\nProbably an older copy of a file of this package was loaded:\n   %s"
-          % (_e, "\n   ".join(_loaded_files())))
-
-_old = _stale_files()
-if _old:
-    _fatal("compareQt", "compareQt: older files were loaded -- replace them with the ones delivered "
-          "with compareQt, or remove the old copies:\n   " + "\n   ".join(_old))
+import flowcore as fcore
+import cineio
+import cinemedia
+from cinemedia import VIDEO_EXTS, IMAGE_EXTS
 
 VERSION = "0.4"
+BIG_STEP = {"zoom": 0.1, "shift": 10.0}
 DIFF_SCALER = 6
 B_FILL = 96
 LABEL_COLOR = (255, 255, 0)
@@ -180,9 +135,9 @@ def compose(layout, a, b, title_a, title_b, scaler=DIFF_SCALER, swapped=False):
     if layout == "diffonly":
         return diff_image(a, b, scaler, swapped)
     if layout == "a":
-        return put_label(a.copy(), title_a or "A")
+        return put_label(a.copy(), title_a)
     if layout == "b":
-        return put_label(b.copy(), title_b or "B")
+        return put_label(b.copy(), title_b)
     if layout == "hsplit":
         mid = h // 2
         img = np.vstack((a[:mid], b[mid:]))
@@ -546,7 +501,9 @@ class Canvas(QWidget):
         if self._img is None:
             p.setPen(Qt.gray)
             p.drawText(self.rect(), Qt.AlignCenter,
-                       "drop two sources above -- an image folder or a video file")
+                       "\u2191  Source A and B are set in the two boxes above  \u2191\n\n"
+                       "drop an image folder or a video file there -- or use \u2026\n"
+                       "B is optional: with A alone, compareQt plays A")
             return
         s = self.scale()
         h0, w0 = self._img.shape[:2]
@@ -602,14 +559,21 @@ class Canvas(QWidget):
         self.update()
 
 class DropBox(QGroupBox):
-    def __init__(self, letter, on_path, parent=None):
+    HINT = "drop an image folder (TIFF/JPG/PNG) or a video file here"
+    EMPTY_CSS = ("color: #d8dde3; border: 2px dashed #8a96a8; border-radius: 5px;"
+                 " padding: 6px 8px; background: #2a2f37;")
+    HOT_CSS = ("color: #ffffff; border: 2px solid #5b9ae0; border-radius: 5px;"
+               " padding: 6px 8px; background: #2f4a68;")
+    FULL_CSS = "border: 2px solid transparent; padding: 6px 8px;"
+
+    def __init__(self, letter, on_path, on_clear=None, parent=None):
         super().__init__(f"Source {letter}", parent)
         self.on_path = on_path
         self.setAcceptDrops(True)
         lay = QVBoxLayout(self)
         row = QHBoxLayout()
-        self.path_lbl = QLabel("drop an image folder (TIFF/JPG/PNG) or a video file here")
-        self.path_lbl.setStyleSheet("color: gray")
+        self.path_lbl = QLabel(self.HINT)
+        self.path_lbl.setStyleSheet(self.EMPTY_CSS)
         self.path_lbl.setWordWrap(True)
         row.addWidget(self.path_lbl, 1)
         b = QPushButton("\u2026")
@@ -617,6 +581,13 @@ class DropBox(QGroupBox):
         b.setToolTip("browse")
         b.clicked.connect(self._browse)
         row.addWidget(b)
+        if on_clear is not None:
+            b = QPushButton("\u00d7")
+            b.setFixedWidth(28)
+            b.setToolTip("unload this source" + (" -- compareQt then plays A alone"
+                                                 if letter == "B" else ""))
+            b.clicked.connect(on_clear)
+            row.addWidget(b)
         lay.addLayout(row)
         row2 = QHBoxLayout()
         row2.addWidget(QLabel("title"))
@@ -627,8 +598,17 @@ class DropBox(QGroupBox):
     def dragEnterEvent(self, ev):
         if ev.mimeData().hasUrls():
             ev.acceptProposedAction()
+            self.path_lbl.setStyleSheet(self.HOT_CSS)
+
+    def dragLeaveEvent(self, ev):
+        self._restyle()
+
+    def _restyle(self):
+        empty = self.path_lbl.text() == self.HINT
+        self.path_lbl.setStyleSheet(self.EMPTY_CSS if empty else self.FULL_CSS)
 
     def dropEvent(self, ev):
+        self._restyle()
         for url in ev.mimeData().urls():
             p = url.toLocalFile()
             if p:
@@ -651,8 +631,8 @@ class DropBox(QGroupBox):
         self.on_path(p)
 
     def set_path(self, p):
-        self.path_lbl.setText(p)
-        self.path_lbl.setStyleSheet("")
+        self.path_lbl.setText(p if p else self.HINT)
+        self._restyle()
 
 class Main(QMainWindow):
     NAV_STEP = {Qt.NoModifier: 1, Qt.ShiftModifier: 10, Qt.ControlModifier: 100}
@@ -693,8 +673,8 @@ class Main(QMainWindow):
         self.canvas.bZoom.connect(self._b_zoom)
 
         top = QHBoxLayout()
-        self.box_a = DropBox("A", lambda p: self._load("a", p))
-        self.box_b = DropBox("B", lambda p: self._load("b", p))
+        self.box_a = DropBox("A", lambda p: self._load("a", p), lambda: self._unload("a"))
+        self.box_b = DropBox("B", lambda p: self._load("b", p), lambda: self._unload("b"))
         for box in (self.box_a, self.box_b):
             box.title.textChanged.connect(self._redraw)
             box.title.returnPressed.connect(self.canvas.setFocus)
@@ -761,14 +741,21 @@ class Main(QMainWindow):
             return sb
 
         tip_drag = "\nIn the picture: Ctrl+drag moves B, Ctrl+wheel zooms B."
+        tip_big = "\nShift+wheel: steps of %g."
         self.sp_bscale = dsb(0.5, 2.0, 0.01, 3, 1.0,
                              "Zoom of B about the image centre.\n"
                              "Arrows and wheel step 0.01; type for finer values."
-                             + tip_drag)
+                             + tip_big % BIG_STEP["zoom"] + tip_drag)
         self.sp_bdx = dsb(-4000.0, 4000.0, 0.5, 1, 0.0,
-                          "Shift of B to the right, in pixels of A." + tip_drag)
+                          "Shift of B to the right, in pixels of A."
+                          + tip_big % BIG_STEP["shift"] + tip_drag)
         self.sp_bdy = dsb(-4000.0, 4000.0, 0.5, 1, 0.0,
-                          "Shift of B downwards, in pixels of A." + tip_drag)
+                          "Shift of B downwards, in pixels of A."
+                          + tip_big % BIG_STEP["shift"] + tip_drag)
+        self._big_step = {self.sp_bscale: BIG_STEP["zoom"],
+                          self.sp_bdx: BIG_STEP["shift"], self.sp_bdy: BIG_STEP["shift"]}
+        for sb in self._big_step:
+            sb.installEventFilter(self)
         self.sp_brot = dsb(-2.0, 2.0, 0.05, 2, 0.0,
                            "Rotation of B about the image centre, in degrees;\n"
                            "positive = counter-clockwise.")
@@ -782,6 +769,13 @@ class Main(QMainWindow):
         b.setToolTip("Zoom 1, no shift, no rotation (the frame offset stays).")
         b.clicked.connect(self._b_reset)
         gl.addWidget(b, 1, 2)
+        self.btn_boff = b = QPushButton("off")
+        b.setCheckable(True)
+        b.setStyleSheet("QPushButton:checked { background: #ff8c28; color: black; }")
+        b.setToolTip("Switch the alignment of B off for a moment (B only scaled to the\n"
+                     "size of A); the values stay. Changing any of them switches it on again.")
+        b.toggled.connect(self._b_off_toggled)
+        gl.addWidget(b, 2, 2)
         gl.setColumnStretch(2, 1)
         side.addWidget(g)
 
@@ -887,6 +881,13 @@ class Main(QMainWindow):
         self.canvas.setFocus()
 
     def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.Wheel and obj in getattr(self, "_big_step", {}) \
+                and ev.modifiers() & Qt.ShiftModifier:
+            d = ev.angleDelta()
+            v = d.y() if d.y() else d.x()
+            if v:
+                obj.setValue(obj.value() + (1 if v > 0 else -1) * self._big_step[obj])
+            return True
         if ev.type() == QEvent.KeyPress and ev.key() in (
                 Qt.Key_Space, Qt.Key_Return, Qt.Key_Enter):
             sb = obj if isinstance(obj, QAbstractSpinBox) else obj.parent()
@@ -979,12 +980,24 @@ class Main(QMainWindow):
         setattr(self, which, src)
         box = self.box_a if which == "a" else self.box_b
         box.set_path(path)
-        if not box.title.text():
-            box.title.setText(src.name)
         self.settings[f"path_{which}"] = path
         self._propose_offset()
         self._sync_range()
         self._redraw()
+
+    def _unload(self, which):
+        src = getattr(self, which)
+        if src is None:
+            return
+        self._play_stop()
+        src.close()
+        setattr(self, which, None)
+        (self.box_a if which == "a" else self.box_b).set_path(None)
+        self.settings.pop(f"path_{which}", None)
+        self.offset_note.setText("")
+        self._sync_range()
+        self._redraw()
+        self.canvas.setFocus()
 
     def _propose_offset(self):
         if self.a is None or self.b is None:
@@ -1063,11 +1076,27 @@ class Main(QMainWindow):
                 rb.setChecked(True)
         self._redraw()
 
-    def _b_geom(self):
+    def _b_values(self):
         return (self.sp_bscale.value(), self.sp_bdx.value(),
                 self.sp_bdy.value(), self.sp_brot.value())
 
+    def _b_geom(self):
+        if self.btn_boff.isChecked():
+            return (1.0, 0.0, 0.0, 0.0)
+        return self._b_values()
+
+    def _b_off_toggled(self, _on):
+        self._redraw()
+        self.canvas.setFocus()
+
+    def _b_on(self):
+        if self.btn_boff.isChecked():
+            self.btn_boff.blockSignals(True)
+            self.btn_boff.setChecked(False)
+            self.btn_boff.blockSignals(False)
+
     def _set_b_geom(self, scale=None, dx=None, dy=None, rot=None):
+        self._b_on()
         for sb, v in ((self.sp_bscale, scale), (self.sp_bdx, dx),
                       (self.sp_bdy, dy), (self.sp_brot, rot)):
             if v is not None:
@@ -1077,6 +1106,7 @@ class Main(QMainWindow):
         self._redraw()
 
     def _geom_changed(self, *_):
+        self._b_on()
         self._redraw()
 
     def _b_reset(self):
@@ -1391,7 +1421,7 @@ class Main(QMainWindow):
         s["out_dir"] = self.out_dir.text().strip()
         s["swap"] = self.cb_swap.isChecked()
         s["diff_scaler"] = self.diff_scaler.value()
-        s["b_scale"], s["b_dx"], s["b_dy"], s["b_rot"] = self._b_geom()
+        s["b_scale"], s["b_dx"], s["b_dy"], s["b_rot"] = self._b_values()
         try:
             with open(SETTINGS_FILE, "w", encoding="utf-8") as fh:
                 json.dump(s, fh, indent=2)
