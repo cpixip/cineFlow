@@ -2007,11 +2007,11 @@ class SlotManager:
             return
         clean = {k: v for k, v in slot.items() if k in SCENE_PARAMS}
         self.m._apply_preset(clean, f"Slot {name}")
-        self.m.cfg["_note"] = slot.get("_note", "")
 
     def save(self, name):
         snap = {k: self.m.cfg[k] for k in SCENE_PARAMS if k in self.m.cfg}
-        note = str(self.m.cfg.get("_note", "")).strip()
+        old = self.m._settings["slots"].get(name) or {}
+        note = str(old.get("_note", "")).strip()
         if note:
             snap["_note"] = note[:80]
         self.m._settings["slots"][name] = snap
@@ -2073,7 +2073,6 @@ class SlotManager:
         self.m._settings["slots"][name] = slot
         _save_settings(self.m._settings)
         self.refresh()
-        self.m.cfg["_note"] = text
 
     def matches_current(self, slot):
         cur = self.m.cfg
