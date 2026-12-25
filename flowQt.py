@@ -14,6 +14,7 @@
 # Enquiries: license@pixelcircus.com
 
 
+import bisect
 import os
 import sys
 import time
@@ -288,6 +289,107 @@ class Job:
         self.data = data
         self.serial = serial
 
+class GroupSource:
+
+    kind = "images"
+
+    def __init__(self, parts):
+        self.parts = list(parts)
+        self.folders = [d for d, _s in self.parts]
+        self.path = self.folders[0]
+        self.starts = []
+        n = 0
+        for _d, src in self.parts:
+            self.starts.append(n)
+            n += len(src)
+        self._n = n
+        self.files = [f for _d, src in self.parts for f in src.files]
+        self.numbers = [k for _d, src in self.parts for k in src.numbers]
+        fams = sorted({src.backend for _d, src in self.parts})
+        self.backend = "/".join(fams)
+        self.depth = min(src.depth for _d, src in self.parts)
+        self.height = self.width = None
+        self._focus = None
+
+    def locate(self, i):
+        k = bisect.bisect_right(self.starts, int(i)) - 1
+        return k, self.parts[k][1], int(i) - self.starts[k]
+
+    def bounds(self, i):
+        k, src, _li = self.locate(i)
+        return self.starts[k], self.starts[k] + len(src)
+
+    def name_of(self, i):
+        d = self.parts[self.locate(i)[0]][0]
+        return os.path.basename(str(d).rstrip("/\\")) or str(d)
+
+    def focus(self, i):
+        k, src, li = self.locate(i)
+        if k != self._focus:
+            for j, (_d, other) in enumerate(self.parts):
+                if j != k:
+                    other.close()
+            self._focus = k
+        return k, src, li
+
+    def want(self, n):
+        for _d, src in self.parts:
+            src.want(n)
+
+    def __len__(self):
+        return self._n
+
+    def __bool__(self):
+        return self._n > 0
+
+    def __getitem__(self, i):
+        _k, src, li = self.locate(i)
+        return src[li]
+
+    def close(self):
+        for _d, src in self.parts:
+            src.close()
+
+def _scene_name(d):
+    return os.path.basename(str(d).rstrip("/\\")) or str(d)
+
+def _open_group(dirs):
+    parts = []
+    for d in dirs:
+        if not os.path.isdir(d):
+            raise ValueError(f"{_scene_name(d)}: only image folders can be "
+                             f"loaded together -- videos have no frame "
+                             f"numbers to sort them by.")
+        if cm.scan(d).mode == "loose":
+            raise ValueError(f"{_scene_name(d)} holds frames and scene "
+                             f"folders side by side -- load it on its own.")
+        try:
+            src = fcore.open_source(d)
+        except Exception as e:
+            raise ValueError(f"{_scene_name(d)}: {e}")
+        if not len(src):
+            raise ValueError(f"{_scene_name(d)}: no frames.")
+        parts.append((d, src))
+    parts.sort(key=lambda p: min(p[1].numbers))
+    seen = {}
+    for d, src in parts:
+        for k in src.numbers:
+            if k in seen:
+                raise ValueError(
+                    f"{_scene_name(d)} and {_scene_name(seen[k])} share frame "
+                    f"numbers (e.g. {k}) -- they cannot be put in one row.")
+        for k in src.numbers:
+            seen[k] = d
+    size0 = parts[0][1][0].shape[:2]
+    for d, src in parts[1:]:
+        size = src[0].shape[:2]
+        if size != size0:
+            raise ValueError(
+                f"{_scene_name(d)} is {size[1]}x{size[0]}, "
+                f"{_scene_name(parts[0][0])} {size0[1]}x{size0[0]} -- "
+                f"scenes loaded together need the same frame size.")
+    return GroupSource(parts)
+
 _SETTINGS = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                          "flowQt_settings.json")
 
@@ -528,6 +630,7 @@ class Status(QWidget):
         self.last_what = None
         self.last_ms = None
         self.last_reason = ""
+        self.last_by = {}
         self.backend = ""
         self.backend_warn = False
         self.vram = ""
@@ -576,6 +679,7 @@ class Status(QWidget):
         self.last_what = what
         self.last_ms = msec
         self.last_reason = reason
+        self.last_by[what] = msec
         self.update()
 
     def stop(self):
@@ -628,6 +732,14 @@ class Status(QWidget):
                        min(bw, w - pad - max(pad, x)), self._bar_h,
                        QColor(78, 132, 190))
             y += self._bar_h + gap
+            ms = self.last_by.get(self._what)
+            if ms is not None:
+                txt = f"{ms/1000:.2f} s" if ms >= 1000 else f"{ms:.0f} ms"
+                p.setPen(QPen(QColor(125, 131, 139)))
+                p.drawText(QRect(pad, y, w - 2 * pad, row), Qt.AlignLeft,
+                           "last time")
+                p.drawText(QRect(pad, y, w - 2 * pad, row), Qt.AlignRight, txt)
+                y += row + gap
         elif self.last_what is not None:
             p.setPen(QPen(QColor(205, 210, 216)))
             p.drawText(QRect(pad, y, w - 2 * pad, row), Qt.AlignLeft,
@@ -751,7 +863,7 @@ class Canvas(QLabel):
         self.strip_marks_hidden = False
         self._click = None
 
-    dropped = pyqtSignal(str)
+    dropped = pyqtSignal(object, bool)
     droppedConfig = pyqtSignal(str)
     stripClicked = pyqtSignal(int, int, int)
     toggleZoom = pyqtSignal()
@@ -791,6 +903,16 @@ class Canvas(QLabel):
         return None
 
     @staticmethod
+    def dirs_from_mime(mime):
+        out = []
+        if mime.hasUrls():
+            for u in mime.urls():
+                p = u.toLocalFile()
+                if p and os.path.isdir(p) and p not in out:
+                    out.append(p)
+        return out
+
+    @staticmethod
     def classify_drop(mime):
         c = Canvas._config_from_mime(mime)
         if c:
@@ -826,7 +948,9 @@ class Canvas(QLabel):
             self.droppedConfig.emit(p)
         elif kind == "scene":
             ev.acceptProposedAction()
-            self.dropped.emit(p)
+            dirs = self.dirs_from_mime(ev.mimeData()) or [p]
+            add = bool(ev.keyboardModifiers() & Qt.ControlModifier)
+            self.dropped.emit(dirs, add)
         else:
             ev.ignore()
 
@@ -2096,8 +2220,7 @@ class SlotManager:
     def refresh(self):
         if self.btn_saved is not None:
             m = self.m
-            hat = bool(getattr(m, "folder", None)) and \
-                os.path.isfile(scene_config_path(m.folder))
+            hat = m._saved_path() is not None
             self.btn_saved.setEnabled(hat and bool(getattr(m, "_dirty", False)))
         if self.btn_default is not None:
             def_snap = {k: fcore.DEFAULT_CONFIG[k]
@@ -2158,7 +2281,9 @@ class Main(QMainWindow):
         self._hf_cache_key = None
         self._hf_cache_txt = ""
         self.cfg["_neighbor_offset"] = 1
-        self._saved_cfg = None
+        self._saved_cfgs = []
+        self.folders = []
+        self._group_differ = False
 
         self.ar = AutoplayRecorder(self)
         self.slots = SlotManager(self)
@@ -2505,7 +2630,7 @@ class Main(QMainWindow):
         left = QVBoxLayout()
         self._build_view_bar(left)
         self.canvas = Canvas()
-        self.canvas.dropped.connect(self._load_folder)
+        self.canvas.dropped.connect(self._load_scenes)
         self.canvas.droppedConfig.connect(self._load_config_file)
         self.canvas.toggleZoom.connect(self._toggle_zoom)
         self.canvas.stripClicked.connect(self._strip_click)
@@ -2536,7 +2661,7 @@ class Main(QMainWindow):
         lbl_help = QLabel("<span style='color:#7d838b'>"
                           "<b>h</b>&nbsp; shortcuts</span>")
         lbl_help.setTextFormat(Qt.RichText)
-        right.addWidget(lbl_help)
+        right.addWidget(lbl_help, 0, Qt.AlignRight)
 
         root.addLayout(right, 1)
 
@@ -2790,7 +2915,10 @@ class Main(QMainWindow):
         b_open = QPushButton("Load Images")
         b_open.setToolTip("Open a folder of image frames (one scene):\n"
                           "TIFF, JPG or PNG. A mixed folder uses the most\n"
-                          "frequent format and ignores the rest.\n\n"
+                          "frequent format and ignores the rest.\n"
+                          "Ctrl+click adds the folder to the scenes already\n"
+                          "loaded, or takes it out if it is one of them\n"
+                          "(same as Ctrl+drop).\n\n"
                           "Video files use the button next to it -- a\n"
                           "QFileDialog can offer folders OR files, not both.")
         b_open.clicked.connect(self._choose_folder)
@@ -3236,22 +3364,45 @@ class Main(QMainWindow):
         except Exception:
             return None
 
+    def _scene_dirs(self):
+        if not getattr(self, "folder", None):
+            return []
+        return list(getattr(self, "folders", None) or [self.folder])
+
+    def _saved_path(self):
+        for d in self._scene_dirs():
+            p = scene_config_path(d)
+            if os.path.isfile(p):
+                return p
+        return None
+
+    def _scene_bounds(self):
+        if isinstance(self.files, GroupSource) and self.files:
+            return self.files.bounds(self.idx)
+        return 0, len(self.files)
+
     def _sync_dirty(self):
-        hat_datei = bool(getattr(self, "folder", None)) and \
-            os.path.isfile(scene_config_path(self.folder))
-        self._dirty = bool(
-            getattr(self, "folder", None)) and (
-                not hat_datei
-                or (self._saved_cfg is not None
-                    and self._recipe_dict() != self._saved_cfg))
+        dirs = self._scene_dirs()
+        saved = list(getattr(self, "_saved_cfgs", None) or [])
+        hat_datei = bool(dirs) and all(
+            os.path.isfile(scene_config_path(d)) for d in dirs)
+        cur = self._recipe_dict()
+        self._dirty = bool(dirs) and (
+            not hat_datei
+            or any(sv is not None and sv != cur for sv in saved))
         self.slots.refresh()
+        group = len(dirs) > 1
         if self._dirty:
             self.b_export.setStyleSheet(
                 "background:#2f5c8a; border:1px solid #4e84be; color:#e8f0f8;")
             self.b_export.setToolTip(
-                "no cineflow.json for this scene yet \u2014 click to write it"
+                ("not every loaded scene has a cineflow.json yet \u2014 click "
+                 f"to write it to all {len(dirs)}" if group else
+                 "no cineflow.json for this scene yet \u2014 click to write it")
                 if not hat_datei else
-                "unsaved changes \u2014 click to write the cineflow.json")
+                (f"unsaved changes \u2014 click to write the cineflow.json of "
+                 f"all {len(dirs)} scenes" if group else
+                 "unsaved changes \u2014 click to write the cineflow.json"))
         else:
             self.b_export.setStyleSheet("")
             self.b_export.setToolTip(
@@ -3327,7 +3478,9 @@ class Main(QMainWindow):
             self._load_config_file(p)
         elif kind == "scene":
             ev.acceptProposedAction()
-            self._load_folder(p)
+            dirs = Canvas.dirs_from_mime(ev.mimeData()) or [p]
+            add = bool(ev.keyboardModifiers() & Qt.ControlModifier)
+            self._load_scenes(dirs, add)
         else:
             ev.ignore()
 
@@ -3456,7 +3609,10 @@ class Main(QMainWindow):
                 and self.cb_split.currentIndex()
                 and self._split_ref_key() is not None):
             active = None
-        job = Job(tier, self.idx, self.files, cfg, eff_backend,
+        files, idx = self.files, self.idx
+        if isinstance(files, GroupSource):
+            _k, files, idx = files.focus(self.idx)
+        job = Job(tier, idx, files, cfg, eff_backend,
                   active, data=data, serial=self._serial)
         job.reason = reason
         self._busy = True
@@ -3538,9 +3694,8 @@ class Main(QMainWindow):
         self.cfg["_neighbor_offset"] = v
         self._dispatch(fcore._TIER_FLOW, f"test neighbour {v:+d}")
 
-    def _show_help(self):
-        rows = [
-            ("Navigation", ""),
+    HELP_TABS = [
+        ("Navigation", [
             ("Left / Right", "frame \u00b11"),
             ("Shift + Left/Right", "frame \u00b110"),
             ("PageUp / PageDown", "frame \u221210 / +10"),
@@ -3549,68 +3704,94 @@ class Main(QMainWindow):
             ("Up / Down", "step through views"),
             ("1 \u2026 9", "select a view directly (number shown in the list)"),
             ("n / m", "test neighbour, inward / outward"),
-            ("", ""),
-            ("View", ""),
+            ("Esc", "leave the curve preview, back to the cycle"),
+        ]),
+        ("View", [
             ("z / Shift+z", "zoom step up / down (Fit, 1x, 2x, 4x, 8x)"),
             ("Mouse wheel", "zoom around the pointer"),
             ("Click + drag", "pan"),
-            ("l", "split: off -> In | View -> View | In"),
+            ("Double-click", "on the canvas: Fit \u2194 last zoom step"),
+            ("l", "split: off \u2192 In | View \u2192 View | In"),
             ("k", "split reference: In / Out / best"),
-            ("", "  (what does the dedust cost: split on +"),
-            ("", "   reference 'best', then drag the divider)"),
-            ("", "  drop a config .json on the canvas to apply it"),
-            ("Esc", "leave the curve preview, back to the cycle"),
+            ("", "(what does the dedust cost: split on, reference"),
+            ("", "'best', then drag the divider)"),
             ("t", "texture histogram overlay on/off"),
-            ("s / Shift+s", "display shadows: next / previous whole EV step (0…4 EV;"),
-            ("", "  in between with the Shadows slider; view only;"),
-            ("", "  p and REC record what is shown and note the step)"),
-            ("g", "detail filter (guided/gauss)"),
+            ("s / Shift+s", "display shadows: next / previous whole EV step (0\u20264 EV)"),
+            ("", "in between with the Shadows slider; view only --"),
+            ("", "p and REC record what is shown and note the step"),
+            ("g", "detail filter (guided / gauss)"),
+            ("r", "flow backend (RAFT / DIS)"),
+        ]),
+        ("Strips", [
             ("a / Shift+a", "strips: off \u2192 full \u2192 slice / backwards (on Output)"),
-            ("", "  5 strips of the current view, each with another value"),
-            ("", "  click a strip: take its value (Shift: finer, Ctrl: coarser step)"),
-            ("", "  middle strip: left click finer step, right click coarser"),
-            ("", "  slice: drag sideways to move the content of the strips"),
-            ("click a name", "amount / full / gamma: what the strips vary (start: amount)"),
-            ("Ctrl+a", "strips: labels on/off"),
+            ("", "5 strips of the current view, each with another value"),
+            ("click a strip", "take its value"),
+            ("", "Shift: finer step, Ctrl: coarser step"),
+            ("middle strip", "left click: finer step, right click: coarser step"),
+            ("drag sideways", "slice: move the content of the strips"),
+            ("click a name", "amount / full / gamma: what the strips vary"),
+            ("", "(start: amount)"),
+            ("Ctrl+a", "strip labels on/off"),
             ("o (hold)", "the original (input) -- with strips in the middle strip"),
-            ("r", "Backend (RAFT/DIS)"),
-            ("", ""),
-            ("Autoplay & recording", ""),
-            ("x / y", "autoplay forward / back (again stops)"),
+        ]),
+        ("Playback & recording", [
+            ("x / y", "autoplay forward / back (again: stop)"),
             ("space", "play/pause: start forward autostep, or stop"),
-            ("", "  during autoplay: Up/Down and 1-9 change the"),
-            ("", "  view WITHOUT stopping the run"),
-            ("u", "start/stop recording"),
-            ("", ""),
-            ("Parameters & files", ""),
-            ("d", "load defaults (all parameters)"),
-            ("Double-click", "on a slider: its default "
-                            "(label or slider, not the number field);"),
-            ("", "  on the canvas: Fit <-> last zoom step"),
+            ("", "during autoplay, Up/Down and 1\u20269 change the view"),
+            ("", "without stopping the run"),
+            ("u", "start / stop recording"),
+            ("p", "save the current view as PNG"),
+        ]),
+        ("Scenes & files", [
+            ("drop a folder", "load the scene"),
+            ("Ctrl + drop", "add the scene to the loaded ones, or take it out"),
+            ("", "again if it is one of them -- one recipe for all,"),
+            ("", "Save recipe writes it to each scene"),
+            ("drop a .json", "apply the config on the canvas"),
             ("e", "export cineflow.json"),
-            ("p", "save current view as PNG"),
+            ("d", "load defaults (all parameters)"),
+            ("Double-click", "on a slider: its default (label or slider,"),
+            ("", "not the number field)"),
+            ("Slots", "left: load \u00b7 right: store \u00b7 Shift+right: clear"),
+            ("", "Ctrl+right: note"),
             ("c", "edit the view sequence"),
             ("h", "this help"),
-            ("", ""),
-            ("Slots (buttons)", "L=load  R=store  Shift+R=clear  Ctrl+R=note"),
-        ]
-        w = max(len(k) for k, _ in rows)
-        lines = []
-        for k, v in rows:
-            if not k and not v:
-                lines.append("")
-            elif not v:
-                lines.append(f"{k}")
-            else:
-                lines.append(f"  {k.ljust(w)}   {v}")
-        from PyQt5.QtWidgets import QMessageBox
-        box = QMessageBox(self)
-        box.setWindowTitle("Keyboard shortcuts")
-        box.setTextFormat(Qt.PlainText)
-        box.setText("\n".join(lines))
-        box.setStyleSheet("QLabel{font-family: Consolas, 'DejaVu Sans Mono', "
-                          "'Courier New', monospace;}")
-        box.exec_()
+        ]),
+    ]
+
+    def _show_help(self):
+        from PyQt5.QtWidgets import QTabWidget, QDialogButtonBox, QGridLayout
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Keyboard shortcuts")
+        lay = QVBoxLayout(dlg)
+        tabs = QTabWidget()
+        for title, rows in self.HELP_TABS:
+            page = QWidget()
+            g = QGridLayout(page)
+            g.setHorizontalSpacing(18)
+            g.setVerticalSpacing(3)
+            g.setContentsMargins(14, 12, 14, 12)
+            for r, (k, v) in enumerate(rows):
+                if k:
+                    lk = QLabel(f"<b>{k}</b>")
+                    lk.setTextFormat(Qt.RichText)
+                    g.addWidget(lk, r, 0, Qt.AlignLeft | Qt.AlignTop)
+                lv = QLabel(v)
+                lv.setTextFormat(Qt.PlainText)
+                lv.setWordWrap(False)
+                if not k:
+                    lv.setStyleSheet("color:#9aa0a8;")
+                g.addWidget(lv, r, 1, Qt.AlignLeft | Qt.AlignTop)
+            g.setColumnStretch(1, 1)
+            g.setRowStretch(len(rows), 1)
+            tabs.addTab(page, title.replace("&", "&&"))
+        lay.addWidget(tabs)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok)
+        bb.accepted.connect(dlg.accept)
+        lay.addWidget(bb)
+        tabs.setCurrentIndex(getattr(self, "_help_tab", 0))
+        dlg.exec_()
+        self._help_tab = tabs.currentIndex()
 
     def _sync_mode_labels(self):
         self._refresh_cycle_combo()
@@ -3842,8 +4023,8 @@ class Main(QMainWindow):
     def _revert_saved(self):
         if not getattr(self, "folder", None):
             return
-        p = scene_config_path(self.folder)
-        saved = self._read_scene_cfg(p) if os.path.isfile(p) else None
+        p = self._saved_path()
+        saved = self._read_scene_cfg(p) if p else None
         if not saved:
             self.statusBar().showMessage("no readable cineflow.json for this scene", 4000)
             return
@@ -3992,7 +4173,10 @@ class Main(QMainWindow):
         self._dispatch(fcore._TIER_FLOW, f"Frame {self.idx+1}")
 
     def _update_frame_label(self):
-        self.lbl_frame.setText(f"{self.idx+1} / {len(self.files)}")
+        txt = f"{self.idx+1} / {len(self.files)}"
+        if isinstance(self.files, GroupSource) and self.files:
+            txt += f"  \u00b7  {self.files.name_of(self.idx)}"
+        self.lbl_frame.setText(txt)
         self._update_status_state()
 
     def _zoom_changed(self, i, anchor=None):
@@ -4067,10 +4251,11 @@ class Main(QMainWindow):
         if data_key(key) not in self.data:
             off = int(self.cfg.get("_neighbor_offset", 1))
             j = self.idx + off
-            if not self._is_copy() and not (0 <= j < len(self.files)):
+            lo, hi = self._scene_bounds()
+            if not self._is_copy() and not (lo <= j < hi):
                 self.canvas.show_message(
                     f"Test neighbour In{off:+d} would be frame {j+1} \u2014 "
-                    f"outside the scene (1\u2026{len(self.files)}).\n\n"
+                    f"outside the scene ({lo+1}\u2026{hi}).\n\n"
                     f"Reduce the offset, or pick another frame.")
                 self.statusBar().showMessage(
                     f"neighbour In{off:+d} is outside the scene", 5000)
@@ -4499,10 +4684,12 @@ class Main(QMainWindow):
         return start
 
     def _choose_folder(self):
+        add = bool(QApplication.keyboardModifiers() & Qt.ControlModifier)
         d = QFileDialog.getExistingDirectory(
-            self, "Choose image folder (TIFF/JPG/PNG)", self._start_dir())
+            self, ("Add or remove image folder (TIFF/JPG/PNG)" if add else
+                   "Choose image folder (TIFF/JPG/PNG)"), self._start_dir())
         if d:
-            self._load_folder(d)
+            self._load_scenes([d], add)
 
     def _choose_video(self):
         pat = " ".join(f"*{e}" for e in fcore.VIDEO_EXTS)
@@ -4514,7 +4701,88 @@ class Main(QMainWindow):
         if dlg.exec_() and dlg.selectedFiles():
             self._load_folder(dlg.selectedFiles()[0])
 
-    def _load_folder(self, d):
+    def _load_scenes(self, dirs, add=False):
+        def key(d):
+            return os.path.normcase(os.path.abspath(d))
+        seen, uniq = set(), []
+        for d in dirs:
+            if d and key(d) not in seen:
+                seen.add(key(d))
+                uniq.append(d)
+        if not uniq:
+            return
+        cur = self._scene_dirs() if add else []
+        if add and cur and getattr(self.files, "kind", "") != "images":
+            QMessageBox.warning(
+                self, "Cannot add",
+                "A video is loaded -- scenes can only be added to "
+                "image folders.")
+            return
+        if not cur:
+            if len(uniq) == 1:
+                self._load_folder(uniq[0])
+            else:
+                self._load_group(uniq)
+            return
+
+        loaded = {key(d) for d in cur}
+        gone = [d for d in uniq if key(d) in loaded]
+        new = [d for d in uniq if key(d) not in loaded]
+        drop = {key(d) for d in gone}
+        rest = [d for d in cur if key(d) not in drop]
+        if not rest and not new:
+            self.statusBar().showMessage(
+                "the last scene stays -- a drop without Ctrl loads another "
+                "one", 6000)
+            return
+        result = rest + new
+
+        keep = None
+        nums = getattr(self.files, "numbers", None)
+        if nums and self.files:
+            n0 = nums[self.idx]
+            if isinstance(self.files, GroupSource):
+                here = key(self.files.parts[self.files.locate(self.idx)[0]][0])
+            else:
+                here = key(self.folder)
+            if here not in drop:
+                keep = ("at", n0)
+            else:
+                keep = ("after", n0)
+
+        msg = ", ".join([f"+ {_scene_name(d)}" for d in new]
+                        + [f"\u2212 {_scene_name(d)}" for d in gone])
+        ask = bool(new)
+        if len(result) == 1:
+            self._load_folder(result[0], keep=keep, ask=ask, reason=msg)
+        else:
+            self._load_group(result, keep=keep, ask=ask, reason=msg)
+
+    @staticmethod
+    def _pick_index(numbers, keep):
+        if not keep or not numbers:
+            return 0
+        how, n0 = keep
+        if how == "at" and n0 in numbers:
+            return numbers.index(n0)
+        later = [i for i, k in enumerate(numbers) if k > n0]
+        if later:
+            return later[0]
+        return len(numbers) - 1
+
+    def _load_group(self, dirs, keep=None, ask=True, reason="loaded"):
+        try:
+            src = _open_group(dirs)
+        except ValueError as e:
+            QMessageBox.warning(self, "Cannot load the scenes together",
+                                str(e))
+            return False
+        self._install_source(src, src.folders,
+                             self._pick_index(src.numbers, keep), ask=ask,
+                             reason=reason)
+        return True
+
+    def _load_folder(self, d, keep=None, ask=True, reason="loaded"):
         if os.path.isdir(d):
             lay = cm.scan(d)
             if lay.mode == "loose":
@@ -4528,17 +4796,25 @@ class Main(QMainWindow):
                 box.setDefaultButton(cancel)
                 box.exec_()
                 if box.clickedButton() is not use:
-                    return
+                    return False
         try:
             src = fcore.open_source(d)
         except Exception as e:
             QMessageBox.warning(self, "Cannot load", f"{d}\n\n{e}")
-            return
+            return False
+        self._install_source(
+            src, [d], self._pick_index(getattr(src, "numbers", None), keep),
+            ask=ask, reason=reason)
+        return True
 
+    def _install_source(self, src, folders, idx0=0, ask=True, reason="loaded"):
         self._serial += 1
         self.worker.set_latest(self._serial)
 
+        group = len(folders) > 1
+        d = folders[0]
         self.folder = d
+        self.folders = list(folders)
         self.files = src
         if src.kind == "video":
             self._frame_size = (src.height, src.width)
@@ -4547,36 +4823,65 @@ class Main(QMainWindow):
                 self._frame_size = src[0].shape[:2]
             except Exception:
                 self._frame_size = None
-        self.idx = 0
+        self.idx = int(np.clip(idx0, 0, len(src) - 1))
         self.data = None
+        self.sld_frame.blockSignals(True)
         self.sld_frame.setMaximum(len(src) - 1)
-        self.sld_frame.setValue(0)
+        self.sld_frame.setValue(self.idx)
+        self.sld_frame.blockSignals(False)
         self._update_frame_label()
         tag = "Video" if src.kind == "video" else "Frames"
         _hw0 = self._frame_size
         _dim = f", {_hw0[1]}x{_hw0[0]}" if _hw0 else ""
-        self.setWindowTitle(f"flowQt {__version__} -- {os.path.basename(d)}  "
+        names = " + ".join(_scene_name(f) for f in folders)
+        self.setWindowTitle(f"flowQt {__version__} -- {names}  "
                             f"({len(src)} {tag}{_dim}, {src.backend})")
         self._settings[_DIR_KEY] = d
         _save_settings(self._settings)
 
-        p = scene_config_path(d)
+        paths = [scene_config_path(f) for f in folders]
+        have = [p for p in paths if os.path.isfile(p)]
         laden = False
-        _nm = os.path.basename(str(d).rstrip("/\\")) or str(d)
         _hw = getattr(self, "_frame_size", None)
         _sz = f", {_hw[1]}x{_hw[0]}" if _hw else ""
         _basis = (COPY if self._is_copy() else
                   f"{self.cfg.get('mode', 'best')}, "
                   f"{self.cfg.get('flow_backend', '?')}, "
                   f"context=+-{self.cfg.get('context', '?')}")
-        _cfg_txt = ("cineflow.json found" if os.path.isfile(p)
-                    else f"no cineflow.json -- using current ({_basis})")
-        fcore.log("scene", f"{_nm} -- {len(self.files)} frames{_sz}, {_cfg_txt}")
-        if os.path.isfile(p):
+        if group:
+            fcore.log("scene", f"{len(folders)} scenes together -- "
+                               f"{len(src)} frames{_sz}, "
+                               f"{len(have)} with cineflow.json")
+            for f, p in zip(folders, paths):
+                fcore.log("scene", f"  {_scene_name(f)}"
+                                   f"{' (cineflow.json)' if os.path.isfile(p) else ''}")
+        else:
+            _cfg_txt = ("cineflow.json found" if have
+                        else f"no cineflow.json -- using current ({_basis})")
+            fcore.log("scene", f"{_scene_name(d)} -- {len(self.files)} "
+                               f"frames{_sz}, {_cfg_txt}")
+        differ = False
+        if group and len(have) > 1:
+            kinds = []
+            for p in have:
+                r = self._read_scene_cfg(p)
+                if r not in kinds:
+                    kinds.append(r)
+            differ = len(kinds) > 1
+        self._group_differ = differ
+        if have and ask:
             box = QMessageBox(self)
             box.setWindowTitle("Recipe found")
-            box.setText("This scene already has a saved recipe:")
-            box.setInformativeText(os.path.basename(p))
+            if group:
+                box.setText(
+                    f"{len(have)} of the {len(folders)} scenes have a saved "
+                    f"recipe" + (" \u2014 and they differ." if differ else "."))
+                box.setInformativeText(
+                    "Loading takes the one of "
+                    f"{_scene_name(os.path.dirname(have[0]))}.")
+            else:
+                box.setText("This scene already has a saved recipe:")
+                box.setInformativeText(os.path.basename(have[0]))
             b_keep = box.addButton("Keep current recipe",
                                    QMessageBox.ActionRole)
             b_load = box.addButton("Load saved recipe", QMessageBox.ActionRole)
@@ -4594,6 +4899,7 @@ class Main(QMainWindow):
                                           b_keep.setFocus(Qt.OtherFocusReason)))
             box.exec_()
             laden = (box.clickedButton() is b_load)
+        p = have[0] if have else paths[0]
         if laden:
             try:
                 import json
@@ -4612,28 +4918,53 @@ class Main(QMainWindow):
                 QMessageBox.warning(self, "Recipe not readable",
                                     f"{p}\n\n{e!r}\n\n"
                                     "The current settings are kept.")
-        elif os.path.isfile(p):
+        elif have and ask:
             self.statusBar().showMessage(
                 "scene recipe NOT loaded -- keeping the current settings. "
                 "Exporting will overwrite it.", 8000)
-        if laden or not os.path.isfile(p):
-            self._saved_cfg = self._recipe_dict()
-        else:
-            self._saved_cfg = (self._read_scene_cfg(p)
-                               or self._recipe_dict())
+        cur = self._recipe_dict()
+        self._saved_cfgs = []
+        for q in paths:
+            if not os.path.isfile(q):
+                self._saved_cfgs.append(None)
+            elif laden and q == p:
+                self._saved_cfgs.append(cur)
+            else:
+                self._saved_cfgs.append(self._read_scene_cfg(q) or cur)
         self._sync_dirty()
         self._sync_derived_ui()
 
         self._sync_diag_enabled(self._current_view())
         self._update_status_state()
         self._sync_flow_div_range()
-        self._dispatch(fcore._TIER_FLOW, "loaded")
+        self._dispatch(fcore._TIER_FLOW, reason)
 
     def _export(self):
-        if not getattr(self, "folder", None):
+        dirs = self._scene_dirs()
+        if not dirs:
             return False
-        return self._write_recipe(self._recipe_dict(),
-                                  scene_config_path(self.folder))
+        if len(dirs) == 1:
+            return self._write_recipe(self._recipe_dict(),
+                                      scene_config_path(dirs[0]))
+        if getattr(self, "_group_differ", False):
+            r = QMessageBox.question(
+                self, "Overwrite recipes?",
+                f"The {len(dirs)} scenes had different recipes when they "
+                f"were loaded.\n\nWrite the current recipe to all of them?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if r != QMessageBox.Yes:
+                return False
+        cfg = self._recipe_dict()
+        for d in dirs:
+            if not self._write_recipe(cfg, scene_config_path(d), quiet=True):
+                return False
+        self._group_differ = False
+        _b = (COPY if cfg.get("mode") == COPY else
+              f"{cfg.get('mode', '?')}, {cfg.get('flow_backend', '?')}, "
+              f"context=+-{cfg.get('context', '?')}")
+        self.statusBar().showMessage(
+            f"config written to {len(dirs)} scenes ({_b})", 6000)
+        return True
 
     def _recipe_dict(self):
         return cineio.scene_recipe(self.cfg)
@@ -4652,7 +4983,7 @@ class Main(QMainWindow):
             self.statusBar().showMessage(f"written: {path}", 6000)
         return ok
 
-    def _write_recipe(self, cfg, path, mark_saved=True):
+    def _write_recipe(self, cfg, path, mark_saved=True, quiet=False):
         try:
             _atomic_write_json(path, cfg)
         except OSError as e:
@@ -4660,8 +4991,17 @@ class Main(QMainWindow):
             self.statusBar().showMessage(f"export failed: {e!r}", 8000)
             return False
         if mark_saved:
-            self._saved_cfg = self._recipe_dict()
+            want = os.path.normcase(os.path.abspath(path))
+            saved = list(getattr(self, "_saved_cfgs", None) or [])
+            for i, d in enumerate(self._scene_dirs()):
+                if i < len(saved) and os.path.normcase(os.path.abspath(
+                        scene_config_path(d))) == want:
+                    saved[i] = self._recipe_dict()
+            self._saved_cfgs = saved
             self._sync_dirty()
+            if quiet:
+                fcore.log("config", f"written: {path}")
+                return True
             _b = (COPY if cfg.get("mode") == COPY else
                   f"{cfg.get('mode', '?')}, {cfg.get('flow_backend', '?')}, "
                   f"context=+-{cfg.get('context', '?')}")

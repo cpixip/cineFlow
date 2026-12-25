@@ -1282,6 +1282,65 @@ def run_copy(scene, config, run_dir, force_format=None,
     return {"out": out_dir, "frames": n, "fps": n / total if total else None,
             "seconds": total}
 
+def scene_out_path(scene, run_dir, fmt, video_codec=DEFAULT_VIDEO_CODEC):
+    if fmt == "video":
+        return (scene_output_dir(run_dir, scene) if scene.rel_path
+                else os.path.join(run_dir, safe_name(scene.name))) \
+            + VIDEO_CODECS[video_codec]["ext"]
+    return scene_output_dir(run_dir, scene)
+
+INCOMPLETE = {"_incomplete": True}
+
+def _has_output(path, fmt):
+    if fmt == "video":
+        return os.path.isfile(path)
+    if not os.path.isdir(path):
+        return False
+    if os.path.isfile(os.path.join(path, cineio.RECORD_NAME)):
+        return True
+    try:
+        return any(cm.frame_number(f) is not None and
+                   f.lower().endswith((".tif", ".tiff"))
+                   for f in os.listdir(path))
+    except OSError:
+        return False
+
+def update_state(scene, scene_cfg, run_dir, force_format=None,
+                 video_codec=DEFAULT_VIDEO_CODEC):
+    fmt = force_format or ("video" if scene.kind == "video_file" else "tiff")
+    out = scene_out_path(scene, run_dir, fmt, video_codec)
+    if not _has_output(out, fmt):
+        others = [(f, c) for f, c in [("tiff", None)] +
+                  [("video", c) for c in sorted(VIDEO_CODECS)]
+                  if (f, c) != (fmt, video_codec if fmt == "video" else None)]
+        for f, c in others:
+            p = scene_out_path(scene, run_dir, f, c or DEFAULT_VIDEO_CODEC)
+            if p != out and _has_output(p, f):
+                return "format"
+        return "new"
+    rec = cineio.record_path(out)
+    try:
+        with open(rec) as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError):
+        return "incomplete"
+    if not isinstance(doc, dict) or doc.get("_incomplete"):
+        return "incomplete"
+    done = {k: v for k, v in doc.items() if not str(k).startswith("_")}
+    return "same" if done == cineio.scene_recipe(scene_cfg) else "changed"
+
+def mark_incomplete(scene, run_dir, force_format=None,
+                    video_codec=DEFAULT_VIDEO_CODEC):
+    fmt = force_format or ("video" if scene.kind == "video_file" else "tiff")
+    rec = cineio.record_path(scene_out_path(scene, run_dir, fmt, video_codec))
+    if os.path.isfile(rec):
+        try:
+            with open(rec, "w") as fh:
+                json.dump(INCOMPLETE, fh)
+                fh.write("\n")
+        except OSError as e:
+            print(f"  [update] WARNING: cannot mark {rec}: {e!r}")
+
 def open_scene_io(scene, config, run_dir, force_format=None,
                   video_codec=DEFAULT_VIDEO_CODEC):
     fmt = force_format or ("video" if scene.kind == "video_file" else "tiff")
@@ -1319,9 +1378,7 @@ def open_scene_io(scene, config, run_dir, force_format=None,
                         color_prim=None, color_range="pc")
 
     if fmt == "video":
-        spec = VIDEO_CODECS[video_codec]
-        out = (scene_output_dir(run_dir, scene) if scene.rel_path
-               else os.path.join(run_dir, safe_name(scene.name))) + spec["ext"]
+        out = scene_out_path(scene, run_dir, fmt, video_codec)
         writer = AsyncVideoWriter(out, video_codec, w, h,
                                   fps=src_meta["fps"],
                                   color_space=src_meta["color_space"],
@@ -1330,7 +1387,7 @@ def open_scene_io(scene, config, run_dir, force_format=None,
                                   color_range=src_meta["color_range"],
                                   queue_size=config["writer_queue_size"])
     else:
-        out = scene_output_dir(run_dir, scene)
+        out = scene_out_path(scene, run_dir, fmt)
         frame_numbers = scene.numbers if files else None
         writer = AsyncWriter(out,
                              bit_depth=config["output_bit_depth"],
@@ -1667,6 +1724,14 @@ def parse_cli(argv):
                          "instead of directly into the output folder -- for "
                          "comparing runs. '--tag texref-sweep' gives "
                          "2026-07-12_1834_texref-sweep.")
+    ap.add_argument("--update", action="store_true",
+                    help="Write into the output of an earlier run and compute "
+                         "only what has changed: scenes whose recipe differs "
+                         "from the one in their cineflow_run.json, and scenes "
+                         "without one (new, aborted, or cleared by hand). The "
+                         "others are skipped; frames are overwritten in "
+                         "place. A changed input is not detected -- clear "
+                         "that scene's output folder. Not with --tag.")
     ap.add_argument("--force-config", default=None, metavar="FILE",
                     help="Use THIS config and IGNORE the scenes' own recipes "
                          "(level 4 below). For A/B tests of several parameter "
@@ -1689,12 +1754,22 @@ def main(argv=None):
                                 input_path=args.input)
     scenes, notes = discover_scenes(args.input)
     run_dir, new = resolve_output(args.input, args.output, config, args.tag)
-    check_output(run_dir, args.input, new)
+    if args.update:
+        if args.tag:
+            sys.exit(f"[{APP_TAG}] ERROR: --update writes into the output of "
+                     f"an earlier run -- it cannot be combined with --tag.")
+        if new:
+            sys.exit(f"[{APP_TAG}] ERROR: --update needs the output folder of "
+                     f"an earlier run.")
+        check_output(run_dir, args.input, True)
+    else:
+        check_output(run_dir, args.input, new)
 
     print("=" * 68)
     print(f"  {APP_TAG}")
     print(f"  input:   {args.input}")
-    print(f"  output:  {run_dir}{'  (new)' if new else ''}")
+    print(f"  output:  {run_dir}{'  (new)' if new else ''}"
+          f"{'  (update)' if args.update else ''}")
     if FOLDER_CONFIG_FILENAME in config["_config_sources"]:
         print(f"  config:  {FOLDER_CONFIG_FILENAME} (applies to every scene)")
     if forced:
@@ -1710,7 +1785,40 @@ def main(argv=None):
     for t in notes:
         print(f"  [scenes] NOTE: {t}")
 
-    if not check_disk_space(scenes, config, run_dir, args.output_format,
+    states = {}
+    todo = scenes
+    if args.update:
+        import contextlib, io
+        for scene in scenes:
+            with contextlib.redirect_stdout(io.StringIO()):
+                cfg = load_scene_config(config, scene, forced=forced)
+            states[id(scene)] = ("new" if cfg is None else
+                                 update_state(scene, cfg, run_dir,
+                                              args.output_format,
+                                              args.video_codec))
+        count = {}
+        for st in states.values():
+            count[st] = count.get(st, 0) + 1
+        parts = [f"{count[k]} {label}" for k, label in
+                 (("same", "unchanged (skipped)"), ("changed", "changed"),
+                  ("new", "new"), ("incomplete", "incomplete"),
+                  ("format", "with another output format (skipped)"))
+                 if count.get(k)]
+        print(f"[update] {', '.join(parts)}")
+        for scene in scenes:
+            st = states[id(scene)]
+            if st in ("changed", "new", "incomplete"):
+                print(f"  [update] {st:<10} {scene.name}")
+            elif st == "format":
+                print(f"  [update] {scene.name}: the output there has another "
+                      f"format -- clear it to compute this scene")
+        todo = [s for s in scenes
+                if states[id(s)] in ("changed", "new", "incomplete")]
+        if not todo:
+            print(f"[update] nothing to compute.")
+            return
+
+    if not check_disk_space(todo, config, run_dir, args.output_format,
                             video_codec=args.video_codec):
         sys.exit(f"[{APP_TAG}] aborted -- not enough disk space.")
     os.makedirs(run_dir, exist_ok=True)
@@ -1730,9 +1838,12 @@ def main(argv=None):
     summary = []
     skipped = []
 
-    for i, scene in enumerate(scenes):
-        print(f"\n[{i+1}/{len(scenes)}] {scene.name}  ({scene.kind})")
+    for i, scene in enumerate(todo):
+        print(f"\n[{i+1}/{len(todo)}] {scene.name}  ({scene.kind})")
         scene_cfg = load_scene_config(config, scene, forced=forced)
+        if args.update and states.get(id(scene)) in ("changed", "incomplete"):
+            mark_incomplete(scene, run_dir, args.output_format,
+                            args.video_codec)
         if scene_cfg is None:
             skipped.append(scene.name)
             continue

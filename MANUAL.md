@@ -84,15 +84,16 @@
     - [8.5.B REC — mp4 / tif](#85b-rec--mp4--tif)
 - [9. Exchanging material with DaVinci Resolve](#9-exchanging-material-with-davinci-resolve)
   - [9.1 Export](#91-export)
-  - [9.2 Grouping scenes by film stock](#92-grouping-scenes-by-film-stock)
+  - [9.2 Grouping scenes](#92-grouping-scenes)
   - [9.3 Video clips — the quick route](#93-video-clips--the-quick-route)
   - [9.4 Coming back](#94-coming-back)
 - [10. Dust and scratches](#10-dust-and-scratches)
 - [Appendix — Keyboard reference](#appendix--keyboard-reference)
   - [A.1 Navigation](#a1-navigation)
   - [A.2 View](#a2-view)
-  - [A.3 Autoplay and recording](#a3-autoplay-and-recording)
-  - [A.4 Parameters and files](#a4-parameters-and-files)
+  - [A.3 Strips](#a3-strips)
+  - [A.4 Playback and recording](#a4-playback-and-recording)
+  - [A.5 Scenes and files](#a5-scenes-and-files)
 
 ---
 
@@ -137,7 +138,7 @@ In order to load some material, simply drag a video file onto the large area.
 
 That is the entire loading procedure. If your material sits as .tif frames in a single folder, drop that folder instead — flowQt accepts both.
 
-> **Note:** If you started flowQt under WSL2, a drag and drop of Windows folders is not possible; the **Load Tif** and **Load Video** buttons do the same job.
+> **Note:** If you started flowQt under WSL2, a drag and drop of Windows folders is not possible; the **Load Images** and **Load Video** buttons do the same job.
 
 ![Opening via Drag-and_Drop](images/02-DragDrop.png)
 
@@ -257,7 +258,8 @@ Now press it.
 The moment you do this, flowQt writes a small text file: `cineflow.json` inside a scene folder, or, in case of a video file, a `<name>_cineflow.json` beside the video file.
 
 This file contains the complete recipe the current result was computed
-with. Once it is saved, the button returns to its normal colour.
+with. Once it is saved, the button returns to its normal colour. With
+several scenes loaded together (9.2, "Grouping scenes"), each of them gets the same recipe.
 
 The recipe file is more than a souvenir. It is the bridge to the next
 section: **this is precisely the file the batch program `cineFlow.py`reads.** What you tuned by hand here, it will apply across a hundred scenes without you touching a slider again.
@@ -311,8 +313,9 @@ holds frames *and* scene folders is not a valid project — cineFlow
 stops and says so.
 
 The output goes directly into the folder you name, and that folder has
-to be empty or not exist yet. cineFlow never writes over anything and
-never deletes anything. A project comes back with its scene folders:
+to be empty or not exist yet. cineFlow never deletes anything, and it
+writes over existing frames only when asked to with `--update` (below).
+A project comes back with its scene folders:
 
 ```
 03_flow/
@@ -337,6 +340,20 @@ python cineFlow.py /path/to/02_align /path/to/tests --tag strong-enhance
 Each such run gets a new folder inside `tests`, named after the moment
 it started: `2026-12-19_1035_strong-enhance`. Without any output folder
 at all, cineFlow writes to `results/<timestamp>` next to the input.
+
+Once a reel is done, a few scenes often get a better recipe afterwards.
+`--update` brings the existing result up to date:
+
+```
+python cineFlow.py /path/to/02_align /path/to/03_flow --update
+```
+
+cineFlow compares the recipe of every scene with the one in the
+`cineflow_run.json` of its output and computes only the scenes where
+the two differ, together with those that have no such file — new
+scenes, or scenes whose output folder you emptied. Their frames are
+written over in place; all other scenes stay as they are. To recompute
+a scene whose input has changed, empty its output folder.
 
 Each scene comes back in the shape it went in: a folder of TIFFs stays
 a folder of TIFFs, a video file stays a video file. Every frame keeps
@@ -1048,7 +1065,8 @@ alone:
 python cineFlow.py /path/to/scenes /path/to/output
 ```
 
-The output folder has to be empty or not exist yet (2.3.A).
+The output folder has to be empty or not exist yet; to bring an earlier
+result up to date instead, add `--update` (2.3.A).
 
 ## 5.10 How to be wrong
 
@@ -1766,7 +1784,7 @@ The result is one folder per scene:
 `scene_10`. The cineTools sort scene folders by number and read them in
 the right order.
 
-## 9.2 Grouping scenes by film stock
+## 9.2 Grouping scenes
 
 A reel often mixes stocks, and each stock wants its own recipe. The
 scene folders from 9.1 can be regrouped by hand for that: move all
@@ -1790,7 +1808,18 @@ The numbering in such a folder has gaps wherever a scene from another
 folder sat in the film. That is fine for all cineTools: cineFlow writes
 every frame under the number of its source file, gaps included, so the
 round trip works as with one folder per scene. As with any block of
-several scenes, the batch handles the cuts between them by itself (5.2).
+several scenes, the batch handles the cuts between them by itself (5.2, "Don't process a full reel").
+
+The same can be had without moving a file. Drop a scene folder onto
+flowQt with `Ctrl` held, and it joins the scenes already loaded; they
+are lined up by frame number and play as one. Scenes from the same
+take, or on the same stock, can be tuned together this way and seen
+side by side. **Save recipe** then writes the same recipe into the
+`cineflow.json` of every loaded scene, and the batch finds it there as
+usual. A second `Ctrl` + drop of a loaded scene takes it out again;
+`Ctrl` + click on **Load Images** works the same. Each scene folder
+stays its own scene: flowQt never takes a neighbour from across a
+folder boundary, just as the batch does not.
 
 ## 9.3 Video clips — the quick route
 
@@ -1891,8 +1920,8 @@ turned around.
 
 # Appendix — Keyboard reference
 
-The same list the program shows on key `h`. If the two ever disagree,
-believe the program.
+The same list the program shows on key `h`, in the same five parts.
+If the two ever disagree, believe the program.
 
 ## A.1 Navigation
 
@@ -1906,24 +1935,7 @@ believe the program.
 | `Up` / `Down` | step through the views |
 | `1` … `9` | select a view directly (the number is shown in the list) |
 | `n` / `m` | test neighbour, inward / outward |
-
-## A.2 View
-
-| key | |
-|---|---|
-| `z` / `Shift+z` | zoom step up / down (Fit, 1×, 2×, 4×, 8×) |
-| Mouse wheel | zoom around the pointer |
-| Double-click on the canvas | Fit ↔ last zoom step |
-| Click and drag | pan |
-| `l` | split: off → In \| View → View \| In |
-| `k` | split reference: In / Out / best |
-| `t` | texture histogram overlay on / off |
-| `g` | detail filter (guided / gauss) |
-| `r` | flow backend (RAFT / DIS) |
-| `c` | edit the view sequence |
 | `Esc` | leave the curve preview and go back to the cycle |
-
-Dropping a config `.json` on the canvas applies it.
 
 `Esc` belongs to the curve preview: with the preview box set to
 `on-edit`, touching a trust or texture slider switches the display to
@@ -1933,26 +1945,55 @@ position in the cycle. `Esc` ends it and puts you back where you were;
 so do `Up`/`Down` and the number keys. The cycle itself is not
 changed.
 
-## A.3 Autoplay and recording
+## A.2 View
 
 | key | |
 |---|---|
-| `space` | play / pause: start a forward run, or stop it |
+| `z` / `Shift+z` | zoom step up / down (Fit, 1×, 2×, 4×, 8×) |
+| Mouse wheel | zoom around the pointer |
+| Click and drag | pan |
+| Double-click on the canvas | Fit ↔ last zoom step |
+| `l` | split: off → In \| View → View \| In |
+| `k` | split reference: In / Out / best |
+| `t` | texture histogram overlay on / off |
+| `s` / `Shift+s` | display shadows: next / previous whole EV step (0…4 EV), view only |
+| `g` | detail filter (guided / gauss) |
+| `r` | flow backend (RAFT / DIS) |
+
+## A.3 Strips
+
+| key | |
+|---|---|
+| `a` / `Shift+a` | strips: off → full → slice / backwards (on Output) |
+| Click on a strip | take its value; `Shift`: finer step, `Ctrl`: coarser step |
+| Middle strip | left click: finer step, right click: coarser step |
+| Drag sideways | slice: move the content of the strips |
+| Click on a name | `amount` / `full` / `gamma`: what the strips vary |
+| `Ctrl+a` | strip labels on / off |
+| `o` (hold) | the original — with strips, in the middle strip |
+
+## A.4 Playback and recording
+
+| key | |
+|---|---|
 | `x` / `y` | autoplay forward / back (again stops) |
+| `space` | play / pause: start a forward run, or stop it |
 | `u` | start / stop recording |
+| `p` | save the current view as PNG |
 
 During a run, `Up`/`Down` and `1`–`9` change the view **without**
 stopping it.
 
-## A.4 Parameters and files
+## A.5 Scenes and files
 
 | key | |
 |---|---|
+| Drop a folder or video | load the scene |
+| `Ctrl` + drop | add the scene to the loaded ones, or take it out again (9.2) |
+| Drop a `.json` | apply the settings in it |
+| `e` | export `cineflow.json` |
 | `d` | load defaults (all parameters) |
 | Double-click on a slider | that slider's default (on the label or the slider, not the number field) |
-| `e` | export `cineflow.json` |
-| `p` | save the current view as PNG |
+| Slot buttons | left: load · right: store · `Shift`+right: clear · `Ctrl`+right: note |
+| `c` | edit the view sequence |
 | `h` | this list |
-
-Slot buttons: **L** = load · **R** = store · `Shift`+**R** = clear ·
-`Ctrl`+**R** = note.

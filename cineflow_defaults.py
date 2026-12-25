@@ -14,7 +14,7 @@
 # Enquiries: license@pixelcircus.com
 
 
-VERSION = "3.0"
+VERSION = "3.1"
 
 EPS_GUARD = 1e-3
 
