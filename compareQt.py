@@ -44,7 +44,7 @@ import cineio
 import cinemedia
 from cinemedia import VIDEO_EXTS, IMAGE_EXTS
 
-VERSION = "0.4"
+VERSION = "1.0"
 BIG_STEP = {"zoom": 0.1, "shift": 10.0}
 DIFF_SCALER = 6
 B_FILL = 96
@@ -52,13 +52,13 @@ LABEL_COLOR = (255, 255, 0)
 LABEL_EDGE = 2
 SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                              "compareQt_settings.json")
-LAYOUTS = (("a",      "A only          (Up)"),
-           ("b",      "B only          (Down)"),
-           ("split",  "A | B  vertical split"),
-           ("hsplit", "A / B  horizontal split"),
-           ("side",   "A \u00b7 B  side by side"),
-           ("diff",   "A | B  + diff"),
-           ("diffonly", "diff only"))
+LAYOUTS = (("a",      "1  A only          (Up)"),
+           ("b",      "2  B only          (Down)"),
+           ("split",  "3  A | B  vertical split"),
+           ("hsplit", "4  A / B  horizontal split"),
+           ("side",   "5  A \u00b7 B  side by side"),
+           ("diff",   "6  A | B  centres + diff"),
+           ("diffonly", "7  diff only"))
 HEIGHTS = (("orig", "original height"), ("1080", "1080 px"), ("720", "720 px"))
 CODECS = (("avi", "AVI  \u00b7  MJPG"),
           ("mp4", "MP4  \u00b7  H.264"),
@@ -149,7 +149,11 @@ def compose(layout, a, b, title_a, title_b, scaler=DIFF_SCALER, swapped=False):
         put_label(img, title_a)
         return put_label(img, title_b, x=w + 20)
     mid = w // 2
-    split = np.hstack((a[:, :mid], b[:, mid:]))
+    if layout == "diff":
+        qa, qb = (w - mid) // 2, mid // 2
+        split = np.hstack((a[:, qa:qa + mid], b[:, qb:qb + (w - mid)]))
+    else:
+        split = np.hstack((a[:, :mid], b[:, mid:]))
     split[:, mid - 1:mid + 1] = LABEL_COLOR
     put_label(split, title_a)
     put_label(split, title_b, x=mid + 20)
@@ -861,7 +865,7 @@ class Main(QMainWindow):
         v.addLayout(nav)
 
         hint = QLabel("\u2190/\u2192 frame \u00b7 Shift \u00b110 \u00b7 Ctrl \u00b1100 "
-                      "\u00b7 Home/End \u00b7 Up/Down: A \u21c4 B \u00b7 j/k/l: play back / "
+                      "\u00b7 Home/End \u00b7 Up/Down: A \u21c4 B \u00b7 1\u20267: layout \u00b7 j/k/l: play back / "
                       "stop / play (again: 2\u00d7, 4\u00d7) \u00b7 space: play / pause "
                       "\u00b7 p: snapshot \u00b7 wheel: zoom \u00b7 double-click: fit / 1x "
                       "\u00b7 Ctrl+drag / Ctrl+wheel: move / zoom B "
@@ -927,6 +931,8 @@ class Main(QMainWindow):
             self._play_cmd("rev")
         elif k == Qt.Key_K:
             self._play_cmd("stop")
+        elif Qt.Key_1 <= k < Qt.Key_1 + len(LAYOUTS):
+            self._set_layout(LAYOUTS[k - Qt.Key_1][0])
         elif k in (Qt.Key_Up, Qt.Key_Down):
             cur = self._layout()
             if cur in ("a", "b"):

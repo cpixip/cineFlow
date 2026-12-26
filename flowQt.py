@@ -4174,6 +4174,9 @@ class Main(QMainWindow):
 
     def _update_frame_label(self):
         txt = f"{self.idx+1} / {len(self.files)}"
+        nums = getattr(self.files, "numbers", None)
+        if nums and 0 <= self.idx < len(nums) and nums[self.idx] is not None:
+            txt = f"frame {nums[self.idx]}  \u00b7  " + txt
         if isinstance(self.files, GroupSource) and self.files:
             txt += f"  \u00b7  {self.files.name_of(self.idx)}"
         self.lbl_frame.setText(txt)
