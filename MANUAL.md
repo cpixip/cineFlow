@@ -1663,6 +1663,18 @@ lights up when its contents match what you have set right now. That is
 worth watching: it tells you at a glance whether you are still on a
 stored set or have drifted away from it.
 
+A slot also keeps the last finished output of its settings for the
+frame on screen. Clicking it again shows that result at once, without
+computing, so three or six slots can be flipped against each other as
+fast as you can click, zoomed in as far as you like. A slot gets its
+result whenever a computation with exactly its settings finishes — load
+each slot once, wait for it, and from then on they flip. Its name then
+shows in light blue. Another frame, or a change to a setting, computes
+again — only the part the change affects, so a slot that differs only
+in sharpening is ready in a moment. The stored result covers the
+Output view; another view, the split or the amount strips compute as
+usual.
+
 `Default` (key `d`) restores the factory settings and behaves like a
 slot in every other respect.
 
@@ -1995,5 +2007,6 @@ stopping it.
 | `d` | load defaults (all parameters) |
 | Double-click on a slider | that slider's default (on the label or the slider, not the number field) |
 | Slot buttons | left: load · right: store · `Shift`+right: clear · `Ctrl`+right: note |
+| Slot name in light blue | result for this frame stored, flips at once |
 | `c` | edit the view sequence |
 | `h` | this list |

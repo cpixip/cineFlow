@@ -2075,6 +2075,26 @@ class SlotManager:
         self.buttons = {}
         self.btn_default = None
         self.btn_saved = None
+        self.imgs = {}
+
+    def stored(self, name):
+        e = self.imgs.get(name)
+        slot = self.m._settings["slots"].get(name)
+        if not e or not slot or e["fkey"] != self.m._frame_key():
+            return None
+        if not self.matches(slot, e["recipe"]):
+            return None
+        return e
+
+    def remember(self, cfg, entry):
+        hit = False
+        for nm in self.names:
+            slot = self.m._settings["slots"].get(nm)
+            if slot and self.matches(slot, cfg):
+                self.imgs[nm] = dict(entry, recipe={k: cfg.get(k) for k in SCENE_PARAMS})
+                hit = True
+        if hit:
+            self.refresh()
 
     def build_box(self):
         gP = QGroupBox("Slots  (Shift+right = clear \u00b7 Ctrl+right = note)")
@@ -2130,6 +2150,9 @@ class SlotManager:
                 f"set.", 5000)
             return
         clean = {k: v for k, v in slot.items() if k in SCENE_PARAMS}
+        e = self.stored(name)
+        if e is not None and self.m._flip_to(clean, e, f"Slot {name}"):
+            return
         self.m._apply_preset(clean, f"Slot {name}")
 
     def save(self, name):
@@ -2140,6 +2163,10 @@ class SlotManager:
             snap["_note"] = note[:80]
         self.m._settings["slots"][name] = snap
         _save_settings(self.m._settings)
+        self.imgs.pop(name, None)
+        cur = self.m._current_result()
+        if cur is not None:
+            self.remember(self.m.cfg, cur)
         self.refresh()
         btn = self.buttons.get(name)
         if btn is not None:
@@ -2170,6 +2197,7 @@ class SlotManager:
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if r == QMessageBox.Yes:
             del self.m._settings["slots"][name]
+            self.imgs.pop(name, None)
             _save_settings(self.m._settings)
             self.refresh()
             self.m.statusBar().showMessage(f"Slot {name} cleared.", 4000)
@@ -2199,7 +2227,9 @@ class SlotManager:
         self.refresh()
 
     def matches_current(self, slot):
-        cur = self.m.cfg
+        return self.matches(slot, self.m.cfg)
+
+    def matches(self, slot, cur):
         for k in SCENE_PARAMS:
             if k not in slot or k not in cur:
                 return False
@@ -2211,11 +2241,12 @@ class SlotManager:
                 return False
         return True
 
-    def _style_button(self, button, *, occupied, active, flash=False):
+    def _style_button(self, button, *, occupied, active, flash=False, ready=False):
         f = button.font()
         f.setBold(bool(active))
         button.setFont(f)
-        button.setStyleSheet("color:#e0554a;" if flash else "")
+        button.setStyleSheet("color:#e0554a;" if flash else
+                             "color:#8fb8d8;" if ready else "")
 
     def refresh(self):
         if self.btn_saved is not None:
@@ -2247,7 +2278,11 @@ class SlotManager:
                 tip = (f"{head}Shift+right clears \u00b7 Ctrl+right note"
                        f"<br><br>{vals}")
                 active = self.matches_current(slot)
-                self._style_button(b, occupied=True, active=active)
+                ready = self.stored(nm) is not None
+                if ready:
+                    tip += ("<br><br><i>result for this frame stored -- "
+                            "shown without computing</i>")
+                self._style_button(b, occupied=True, active=active, ready=ready)
             else:
                 b.setText(f"Slot {nm}")
                 tip = ("empty -- right-click stores the current set.<br>"
@@ -2266,6 +2301,9 @@ class Main(QMainWindow):
 
         self.files = []
         self.idx = 0
+        self._flip = None
+        self._data_cfg = None
+        self._data_fkey = None
         self.data = None
         self.cfg = fcore.make_cfg()
         self._serial = 0
@@ -2610,7 +2648,9 @@ class Main(QMainWindow):
         if not getattr(self, "_hist_on", False):
             return
         tex = None
-        if isinstance(self.data, dict):
+        if self._flip is not None:
+            tex = self._flip.get("texture")
+        elif isinstance(self.data, dict):
             tex = self.data.get("texture")
         self._hist_tex.set_texture(tex)
         p50 = self._hist_tex.percentile(50)
@@ -3343,6 +3383,9 @@ class Main(QMainWindow):
     def _apply_view_change(self):
         v = self._current_view()
         self._sync_diag_enabled(v)
+        if self._flip is not None and v != self._result_key():
+            self._dispatch(fcore._TIER_FLOW, "view")
+            return
         if self.data is not None and data_key(v) in self.data:
             self._redraw()
         else:
@@ -3594,8 +3637,12 @@ class Main(QMainWindow):
     def _dispatch(self, tier, reason):
         if not self.files:
             return
+        self._flip = None
         if tier != fcore._TIER_FLOW and (self.data is None or self._is_copy()):
             tier = fcore._TIER_FLOW
+        need = self._tier_needed()
+        if need is not None and need < tier:
+            tier = need
         self._serial += 1
         self.worker.set_latest(self._serial)
 
@@ -3615,6 +3662,7 @@ class Main(QMainWindow):
         job = Job(tier, idx, files, cfg, eff_backend,
                   active, data=data, serial=self._serial)
         job.reason = reason
+        job.fkey = self._frame_key()
         self._busy = True
         self.submit.emit(job)
 
@@ -3631,12 +3679,17 @@ class Main(QMainWindow):
             return
         self._busy = False
         self.data = data
+        self._data_cfg = dict(job.cfg)
+        self._data_fkey = getattr(job, "fkey", None)
         self.busy.finish(TIER_NAMES[job.tier], job.msec,
                          getattr(job, "reason", ""))
         self._redraw()
         self._update_status_state()
         self._sync_flow_div_range()
         self._update_texture_hist()
+        cur = self._current_result()
+        if cur is not None:
+            self.slots.remember(self.cfg, cur)
         self.statusBar().showMessage(
             f"{getattr(job,'reason','')}  --  {job.msec:.0f} ms", 4000)
         self.ar.tick()
@@ -3754,6 +3807,7 @@ class Main(QMainWindow):
             ("", "not the number field)"),
             ("Slots", "left: load \u00b7 right: store \u00b7 Shift+right: clear"),
             ("", "Ctrl+right: note"),
+            ("", "light blue: result for this frame stored, flips at once"),
             ("c", "edit the view sequence"),
             ("h", "this help"),
         ]),
@@ -4008,7 +4062,13 @@ class Main(QMainWindow):
         self._sync_flow_div_range()
         self._sync_dirty()
         if dispatch:
-            self._dispatch(fcore._TIER_FLOW, label)
+            need = self._tier_needed()
+            if need is None:
+                self._flip = None
+                self._redraw()
+                self._update_status_state()
+            else:
+                self._dispatch(need, label)
         return applied, unknown
 
     def _apply_preset(self, preset, label):
@@ -4180,6 +4240,8 @@ class Main(QMainWindow):
         if isinstance(self.files, GroupSource) and self.files:
             txt += f"  \u00b7  {self.files.name_of(self.idx)}"
         self.lbl_frame.setText(txt)
+        if getattr(self, "slots", None) is not None:
+            self.slots.refresh()
         self._update_status_state()
 
     def _zoom_changed(self, i, anchor=None):
@@ -4221,6 +4283,9 @@ class Main(QMainWindow):
     def _split_changed(self, i):
         self.canvas.split_mode = i
         self.canvas.update()
+        if i and self._flip is not None:
+            self._dispatch(fcore._TIER_FLOW, "split")
+            return
         if i:
             if self._ensure_split_ref():
                 return
@@ -4245,8 +4310,89 @@ class Main(QMainWindow):
                 f"same image \u2014 pick another reference (key k).",
                 6000)
 
+    def _frame_key(self):
+        dirs = tuple(str(d) for d in self._scene_dirs()) or (str(getattr(self, "folder", "")),)
+        return (dirs, int(self.idx))
+
+    def _tier_needed(self):
+        d, dc = self.data, self._data_cfg
+        if (d is None or dc is None or self._is_copy()
+                or self._data_fkey != self._frame_key()
+                or dc.get("flow_backend") != self.cfg.get("flow_backend")):
+            return fcore._TIER_FLOW
+        changed = [k for k in SCENE_PARAMS
+                   if k != "mode" and dc.get(k) != self.cfg.get(k)]
+        need = fcore.dirty_tier(changed)
+        if dc.get("mode") != self.cfg.get("mode"):
+            if not (self._mode_key(RESULT_VIEW) in d and self._mode_key("sharp_gate") in d):
+                t = (fcore._TIER_FUSION if "_warped_neighbors" in d
+                     else fcore._TIER_FLOW)
+                need = t if need is None else min(need, t)
+        return need
+
+    def _stat_labels(self):
+        return [self.st_texw, self.st_tex, self.st_trust, self.st_hf]
+
+    def _current_result(self):
+        if self._flip is not None:
+            return dict(self._flip)
+        if (self._busy or self.data is None or self._is_copy()
+                or self._data_fkey != self._frame_key()
+                or self._tier_needed() is not None):
+            return None
+        rk = data_key(self._result_key())
+        img = self.data.get(rk)
+        if img is None:
+            return None
+        return {"fkey": self._frame_key(), "img": img, "key": rk,
+                "texture": self.data.get("texture"),
+                "stats": [(l.text(), l.toolTip(), l.styleSheet())
+                          for l in self._stat_labels()]}
+
+    def _flip_to(self, recipe, entry, label):
+        if self.strips_on or (getattr(self, "cb_split", None) is not None
+                              and self.cb_split.currentIndex()):
+            return False
+        mode = str(recipe.get("mode", self.cfg.get("mode", "best")))
+        if self._cycle_entry() != RESULT_VIEW:
+            return False
+        self._apply_recipe(recipe, label, dispatch=False)
+        if self._is_copy() or data_key(self._result_key()) != entry["key"]:
+            self._apply_recipe(recipe, label)
+            return True
+        self._serial += 1
+        self.worker.set_latest(self._serial)
+        self._busy = False
+        self.busy.stop()
+        self._flip = dict(entry)
+        self._redraw()
+        self._update_status_state()
+        self.slots.refresh()
+        self.statusBar().showMessage(f"{label}: stored result, mode={mode}", 4000)
+        return True
+
+    def _show_flip(self):
+        f = self._flip
+        key = self._current_view()
+        if self._orig_held and "input" in self.data:
+            return False
+        if (key != self._result_key() or f["fkey"] != self._frame_key()
+                or self.strips_on):
+            return False
+        img = display_fn(key, self.cfg, self.shadow_ev)(f["img"])
+        self._sync_split_labels()
+        self.canvas.badge = (f"shadows +{self.shadow_ev:g} EV" if self.shadow_ev else "")
+        self.canvas.strips = None
+        self.canvas.strip_marks_hidden = False
+        self.canvas.set_images(img, None, view_key=key, clear_ref=True)
+        for l, (t, tip, css) in zip(self._stat_labels(), f.get("stats") or []):
+            l.setText(t); l.setToolTip(tip); l.setStyleSheet(css)
+        return True
+
     def _redraw(self):
         if self.data is None:
+            return
+        if self._flip is not None and self._show_flip():
             return
         key = self._current_view()
         if self._orig_held and not self.strips_on and "input" in self.data:
@@ -4450,7 +4596,10 @@ class Main(QMainWindow):
         elif new == STRIP_SLICE and old != STRIP_SLICE:
             cv.slice_dx = 0.0
         self.strips_mode = new
-        self._redraw()
+        if self._flip is not None and self.strips_on:
+            self._dispatch(fcore._TIER_FLOW, "strips")
+        else:
+            self._redraw()
         self._strip_status()
 
     def _strip_status(self):
@@ -4813,6 +4962,8 @@ class Main(QMainWindow):
     def _install_source(self, src, folders, idx0=0, ask=True, reason="loaded"):
         self._serial += 1
         self.worker.set_latest(self._serial)
+        self.slots.imgs.clear()
+        self._flip = None
 
         group = len(folders) > 1
         d = folders[0]
