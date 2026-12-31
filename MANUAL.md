@@ -170,7 +170,7 @@ At the bottom right there is a box labelled **Autoplay | Record**.
 
 
 1. Go to the first frame of your footage (by pressing **Home**).
-2. Make sure you are on the *2. Output (best)* view and that the split-view option is off — it is off when there is no vertical yellow line visibl. Press the **l**-key until the line disappears.
+2. Make sure you are on the *2. Output (best)* view and that the split-view option is off — it is off when there is no vertical yellow line visible. Press the **l**-key until the line disappears.
 3. Set the selector next to REC to **mp4** at the frame rate of your
    film (16, 18 or 24 fps; a loaded video brings its own).
 4. Press **REC**. The button turns red: recording is armed and
