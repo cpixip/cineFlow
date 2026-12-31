@@ -297,11 +297,11 @@ video files lying in the folder itself.
 
 ```
 02_align/
-├── scene_1/              ← a folder of TIFFs: one scene
+├── segment_1/            ← a folder of TIFFs: one scene
 │   ├── frame_00000000.tif
 │   ├── frame_00000001.tif
 │   └── ...
-├── scene_2/              ← another folder of TIFFs: a new scene
+├── segment_2/            ← another folder of TIFFs: a new scene
 │   └── ...
 └── USA_1981.mp4          ← a video file: one scene
 ```
@@ -320,11 +320,11 @@ A project comes back with its scene folders:
 
 ```
 03_flow/
-├── scene_1/
+├── segment_1/
 │   ├── frame_00000000.tif
 │   ├── ...
 │   └── cineflow_run.json
-├── scene_2/
+├── segment_2/
 │   └── ...
 └── USA_1981.mkv
 ```
@@ -412,16 +412,16 @@ name to `cineflow_folder.json`, and save there.
 ```
 scans/
 ├── cineflow_folder.json     ← the general treatment
-├── scene_1/
-├── scene_2/
-├── scene_3/
+├── segment_1/
+├── segment_2/
+├── segment_3/
 │   └── cineflow.json        ← this one needed different settings
-├── scene_4/
+├── segment_4/
 └── ...
 ```
 
 Now every scene is processed with the general recipe contained in
-`cineflow_folder.json`, except scene_3, which brings its own —  saved there with a plain left-click on **Save recipe**,
+`cineflow_folder.json`, except segment_3, which brings its own —  saved there with a plain left-click on **Save recipe**,
 as in 2.2.D. Twenty scenes, two files, one batch run.
 
 One thing to know about this: flowQt writes always a complete recipe, every parameter that matters for the current mode, not just the ones you
@@ -1762,51 +1762,56 @@ DaVinci with every scene in its place.
 
 ## 9.1 Export
 
-On the Deliver page, choose **Custom Export**, set **Render** to
-**Individual clips**, and on the **Video** tab:
+On the Deliver page, choose **Custom Export**, enter `frame_` as **File
+Name** and set **Render** to **Single clip**. On the **Video** tab, these
+settings are needed:
 
 | setting | value |
 |---|---|
-| File name | `Frame_` |
 | Format | TIFF |
 | Codec | RGB 16 bits |
-| Compression | None |
-| Data Levels | Full |
+| Data Levels (under *Advanced Settings*) | Full |
+
+Everything else on this tab is up to you. Compression is best left at
+**None** (2.4.A).
+
+![The Video tab](images/17_DaVinci_Out_1.png)
 
 Then switch to the **File** tab:
 
-1. In **File subfolder**, type `scene_`.
-2. Type `%tim` right after it. A list of DaVinci variables appears.
-3. Pick **Timeline Index** from the list.
+1. In **File subfolder**, type `segment_%`.
+2. Go on typing `time`. A list of DaVinci variables appears, and
+   **Timeline Index** is among them.
+3. Select it.
 
-![Picking the variable](images/17-davinciVariableList.png)
+![Picking the variable](images/17_DaVinci_Out_2.png)
 
-The variable turns into a rounded chip next to the text you typed. The
-File tab should then look like this:
+The variable turns into a rounded chip next to the text you typed, and
+the File tab should look like this:
 
-![The File tab, ready to render](images/18-davinciVariableChip.png)
+![The File tab, ready to render](images/17_DaVinci_Out_3.png)
 
-All other settings as in the picture. Two of them carry the whole round
-trip: **Add source frame count to filename** on, with **8** digits, and
-**Each clip starts at frame** off. Together they put the frame's
-position in the whole timeline into every file name, and that number
-stays with the frame through all the cineTools.
+With **Single clip**, DaVinci counts the frames through the whole
+timeline, across all cuts, and writes that number with **8** digits into
+every file name. **Each clip starts at frame** has to stay off for this.
+The number stays with the frame through all the cineTools, and it is
+what puts every frame back in its place at the end.
 
-The result is one folder per scene:
+The result is one folder per clip on the timeline:
 
 ```
 00_rec709/
-├── scene_1/
-│   ├── Frame_00000000.tif
+├── segment_1/
+│   ├── frame_00000000.tif
 │   └── ...
-├── scene_2/
-│   ├── Frame_00000072.tif
+├── segment_2/
+│   ├── frame_00000072.tif
 │   └── ...
 └── ...
 ```
 
-*Timeline Index* does not pad with zeros, so `scene_2` sits next to
-`scene_10`. The cineTools sort scene folders by number and read them in
+*Timeline Index* does not pad with zeros, so `segment_2` sits next to
+`segment_10`. The cineTools sort scene folders by number and read them in
 the right order.
 
 ## 9.2 Grouping scenes
@@ -1820,9 +1825,9 @@ they are, and tune that folder in flowQt like a single scene.
 scans/
 ├── K40/
 │   ├── cineflow.json
-│   ├── Frame_00000003.tif      ← from scene_1
+│   ├── frame_00000003.tif      ← from segment_1
 │   ├── ...
-│   ├── Frame_00001162.tif      ← from scene_7
+│   ├── frame_00001162.tif      ← from segment_7
 │   └── ...
 └── Agfa/
     ├── cineflow.json
