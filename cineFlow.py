@@ -1717,8 +1717,13 @@ def parse_cli(argv):
                     help="Force the output format. Default: follows the "
                          "input (image dir -> TIFFs, video file -> video). "
                          "Forcing 'video' on image input writes tiff_fps "
-                         "(default 18) -- there is no frame rate in an image "
-                         "folder to read.")
+                         "(default 18, see --fps) -- there is no frame rate "
+                         "in an image folder to read.")
+    ap.add_argument("--fps", default=None, type=float, metavar="N",
+                    help="Frame rate of video output from an image folder "
+                         "(with --output-format video), e.g. 16 for Normal 8. "
+                         "Overrides tiff_fps from the configs. A video input "
+                         "keeps its own frame rate.")
     ap.add_argument("--tag", default=None,
                     help="Write into a new folder <output>/<timestamp>_<tag> "
                          "instead of directly into the output folder -- for "
@@ -1752,6 +1757,10 @@ def main(argv=None):
     forced = args.force_config is not None
     config = load_global_config(args.force_config if forced else args.config,
                                 input_path=args.input)
+    if args.fps is not None:
+        if not args.fps > 0:
+            sys.exit(f"[{APP_TAG}] ERROR: --fps must be a positive number.")
+        config["tiff_fps"] = float(args.fps)
     scenes, notes = discover_scenes(args.input)
     run_dir, new = resolve_output(args.input, args.output, config, args.tag)
     if args.update:
@@ -1841,6 +1850,8 @@ def main(argv=None):
     for i, scene in enumerate(todo):
         print(f"\n[{i+1}/{len(todo)}] {scene.name}  ({scene.kind})")
         scene_cfg = load_scene_config(config, scene, forced=forced)
+        if scene_cfg is not None and args.fps is not None:
+            scene_cfg["tiff_fps"] = float(args.fps)
         if args.update and states.get(id(scene)) in ("changed", "incomplete"):
             mark_incomplete(scene, run_dir, args.output_format,
                             args.video_codec)

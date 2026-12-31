@@ -171,7 +171,8 @@ At the bottom right there is a box labelled **Autoplay | Record**.
 
 1. Go to the first frame of your footage (by pressing **Home**).
 2. Make sure you are on the *2. Output (best)* view and that the split-view option is off — it is off when there is no vertical yellow line visibl. Press the **l**-key until the line disappears.
-3. Set the selector next to REC to **mp4**.
+3. Set the selector next to REC to **mp4** at the frame rate of your
+   film (16, 18 or 25 fps; a loaded video brings its own).
 4. Press **REC**. The button turns red: recording is armed and
    running.
 5. Press the **space bar**.
@@ -460,7 +461,15 @@ unpacks a video into a numbered sequence.
 
 A TIFF folder has no frame rate to read, so writing video from one
 uses `tiff_fps` from the config — 18 by default, the silent Super-8
-norm. Set it if your material ran at something else.
+norm. For material that ran at something else, give it on the command
+line:
+
+```
+python cineFlow.py /path/to/02_align --output-format video --fps 16
+```
+
+`--fps` overrides `tiff_fps` from every config. A video input keeps its
+own frame rate either way.
 
 ### 2.3.F What else you get
 
@@ -1731,9 +1740,13 @@ what a setting does, and it is a nuisance when you meant to record a
 clean result.
 
 The box beside it picks the format. Take **mp4** for a quick look —
-written at 18 fps with the `mp4v` codec, which every player reads and
-nobody would archive — and **tif** when the result has to survive. The
-batch writes FFV1 instead (2.3.D).
+written with the `mp4v` codec, which every player reads and nobody
+would archive — and **tif** when the result has to survive. The batch
+writes FFV1 instead (2.3.D).
+
+mp4 comes at 16, 18 or 25 fps. With a video loaded, its own frame rate
+is preselected; for image folders flowQt keeps your last choice. A tif
+clip is a folder of 8-bit frames, as on screen, and has no frame rate.
 
 ---
 

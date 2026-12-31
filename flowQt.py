@@ -1859,7 +1859,8 @@ class AutoplayRecorder:
         self.b_record = QPushButton("\u25cf REC")
         self.b_record.setCheckable(True)
         self.b_record.setToolTip("Start/stop recording (key u).\n"
-                                 "mp4: <scene>/_clips/clip_NNN.mp4 (18 fps).\n"
+                                 "mp4: <scene>/_clips/clip_NNN.mp4, at the frame rate\n"
+                                 "     chosen next to it.\n"
                                  "tif: <scene>/_clips/clip_NNN/frame_NNNNNNNN.tif\n"
                                  "     (image sequence, lossless, cineFlow layout).\n"
                                  "With autoplay = the whole sequence.")
@@ -1870,14 +1871,65 @@ class AutoplayRecorder:
         lAP.addWidget(self.b_record)
         self.cb_rec_mode = QComboBox()
         self.cb_rec_mode.setFocusPolicy(Qt.NoFocus)
-        self.cb_rec_mode.addItems(["tif", "mp4"])
         self.cb_rec_mode.setToolTip(
             "Recording format:\n"
-            "mp4 = one video (18 fps, mp4v) -- fast, compressed.\n"
-            "tif = folder clip_NNN/ with single TIFF frames --\n"
-            "      lossless, for visual comparison.")
+            "tif = folder clip_NNN/ with single TIFF frames (8 bit, as on\n"
+            "      screen) -- lossless, for visual comparison.\n"
+            "mp4 = one video (mp4v) at the frame rate given -- fast,\n"
+            "      compressed. With a video loaded, its own frame rate\n"
+            "      is preselected.")
+        self.cb_rec_mode.currentIndexChanged.connect(self._rec_mode_changed)
         lAP.addWidget(self.cb_rec_mode)
+        self.set_fps(None)
         return gAP
+
+    REC_FPS = (16.0, 18.0, 25.0)
+
+    def _rec_choice(self):
+        d = self.cb_rec_mode.currentData() if self.cb_rec_mode is not None else None
+        return d if d else ("mp4", 18.0)
+
+    def fps(self):
+        return float(self._rec_choice()[1] or 18.0)
+
+    def set_fps(self, source_fps):
+        vals = list(self.REC_FPS)
+        f = round(float(source_fps), 3) if source_fps and source_fps > 0 else None
+        if f is not None and all(abs(f - v) > 1e-3 for v in vals):
+            vals = sorted(vals + [f])
+        saved = str(self.m._settings.get("rec_mode", "mp4:18"))
+        if saved == "tif":
+            want = ("tif", None)
+        else:
+            try:
+                want = ("mp4", float(saved.split(":", 1)[1]))
+            except (IndexError, ValueError):
+                want = ("mp4", 18.0)
+        if f is not None and want[0] == "mp4":
+            want = ("mp4", f)
+        self.cb_rec_mode.blockSignals(True)
+        self.cb_rec_mode.clear()
+        self.cb_rec_mode.addItem("tif - 8 bit", ("tif", None))
+        for v in vals:
+            self.cb_rec_mode.addItem(f"mp4 - {v:g} fps", ("mp4", v))
+        if want[0] == "tif":
+            i = 0
+        else:
+            i = 1 + min(range(len(vals)), key=lambda k: abs(vals[k] - want[1]))
+        self.cb_rec_mode.setCurrentIndex(i)
+        self.cb_rec_mode.blockSignals(False)
+
+    def _rec_mode_changed(self, i):
+        d = self.cb_rec_mode.itemData(i)
+        if not d:
+            return
+        if d[0] == "tif":
+            self.m._settings["rec_mode"] = "tif"
+        elif getattr(self.m.files, "kind", None) != "video":
+            self.m._settings["rec_mode"] = f"mp4:{d[1]:g}"
+        else:
+            return
+        _save_settings(self.m._settings)
 
     def close(self):
         if self.writer is not None:
@@ -1949,7 +2001,7 @@ class AutoplayRecorder:
         d = base if os.path.isdir(base) else os.path.dirname(base)
         out = os.path.join(d, "_clips")
         os.makedirs(out, exist_ok=True)
-        self.fmt = self.cb_rec_mode.currentText()
+        self.fmt = self._rec_choice()[0]
 
         if self.fmt == "tif":
             n = 1
@@ -1969,13 +2021,14 @@ class AutoplayRecorder:
                 n += 1
             self.path = os.path.join(out, f"clip_{n:03d}.mp4")
             fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-            self.writer = cv2.VideoWriter(self.path, fourcc, 18.0, (w, h))
+            fps = self.rec_fps = self.fps()
+            self.writer = cv2.VideoWriter(self.path, fourcc, fps, (w, h))
             if not self.writer.isOpened():
                 self.m.statusBar().showMessage(
                     f"recording failed (codec?): {self.path}", 6000)
                 self.writer = None
                 return
-            fps_note = "18fps"
+            fps_note = f"{fps:g} fps"
         self.size = (w, h)
         self.start_idx = self.m.idx
         self.view_key = self.m._current_view()
@@ -2024,6 +2077,7 @@ class AutoplayRecorder:
                         "format": self.fmt, "capture": "screen, 8 bit"
                         + _shadow_note(self.rec_shadow)},
                 frames=self.count,
+                fps=self.rec_fps if self.fmt == "mp4" else None,
                 frame_range=(self.start_idx, end_idx),
                 view=self.view_key,
                 log=lambda msg: fcore.log("rec", msg.strip().replace("[config] ", "")))
@@ -4970,6 +5024,7 @@ class Main(QMainWindow):
         self.folder = d
         self.folders = list(folders)
         self.files = src
+        self.ar.set_fps(getattr(src, "fps", None) if src.kind == "video" else None)
         if src.kind == "video":
             self._frame_size = (src.height, src.width)
         else:
