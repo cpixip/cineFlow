@@ -1883,7 +1883,7 @@ class AutoplayRecorder:
         self.set_fps(None)
         return gAP
 
-    REC_FPS = (16.0, 18.0, 25.0)
+    REC_FPS = (16.0, 18.0, 24.0)
 
     def _rec_choice(self):
         d = self.cb_rec_mode.currentData() if self.cb_rec_mode is not None else None
